@@ -1257,10 +1257,8 @@ static uint64_t fnv1a(const char *p, int64_t n)
 }
 
 int mpi_mem_run(ktp_aux_t *aux, char *ert_idx_prefix, const char *out_fn,
-                const char *in1, const char *in2)
+                const char *in1, const char *in2, int n_inflate)
 {
-    worker_t w;
-    mem_worker_init(aux, w, ert_idx_prefix);
 
     /* Rank 0 decides how the output is written and tells the others. */
     /* info: mode, header length, header checksum, message piece size,
@@ -1315,6 +1313,23 @@ int mpi_mem_run(ktp_aux_t *aux, char *ert_idx_prefix, const char *out_fn,
         strncpy(fast_dir, getenv("BWA_MEM2_FAST_DIR"), sizeof(fast_dir) - 1);
         fast_dir[sizeof(fast_dir) - 1] = 0;
     }
+
+    /* -t is the number of threads of a rank all together: leave cores to the
+       threads that read and write, so that they do not fight with the mappers
+       (at most an eighth of the threads; the batch size still follows -t). */
+    {
+        const int files = g_in2.empty() ? 1 : 2;
+        int io = mode == OUT_DIRECT ? 1 : 0;            /* writer */
+        if (g_scan) io += files + (g_rank == 0 ? 1 : 0); /* file readers, border search */
+        else if (g_rank == 0) io += 1 + n_inflate;      /* reader, decompression */
+        if (io > aux->opt->n_threads / 8) io = aux->opt->n_threads / 8;
+        aux->opt->n_threads -= io;
+        if (g_rank == 0 || io > 0)
+            fprintf(stderr, "[bwa-mem2-mpi rank %d] %d threads map, %d are left to input and output\n",
+                    g_rank, aux->opt->n_threads, io);
+    }
+    worker_t w;
+    mem_worker_init(aux, w, ert_idx_prefix);
 
     Writer *wr = NULL;
     if (mode == OUT_DIRECT) {
