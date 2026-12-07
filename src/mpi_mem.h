@@ -23,9 +23,11 @@ int  mpi_mem_size(void);
  * On rank 0, aux->ks/ks2 are the opened read files and aux->fp is the output
  * with the SAM header already written. out_fn is the -o argument or NULL;
  * in1 and in2 (or NULL) are the names of the read files, n_inflate is the
- * number of decompression threads that rank 0 runs. */
+ * number of decompression threads that rank 0 runs, gz1 and gz2 (or NULL)
+ * are the gzFile handles of the read files, nothing read from them yet. */
 int  mpi_mem_run(ktp_aux_t *aux, char *ert_idx_prefix, const char *out_fn,
-                 const char *in1, const char *in2, int n_inflate);
+                 const char *in1, const char *in2, int n_inflate,
+                 void *gz1, void *gz2);
 
 #else
 

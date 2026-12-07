@@ -1376,7 +1376,7 @@ int main_mem(int argc, char *argv[])
     if (mpi_mem_size() > 1)
         mpi_mem_run(&aux, idx_prefix, out_fn, argv[optind + 1],
                     optind + 2 < argc ? argv[optind + 2] : NULL,
-                    no_mt_io ? 0 : (fp2 ? 2 : 1));
+                    no_mt_io ? 0 : (fp2 ? 2 : 1), fp, fp2);
     else
 #endif
     process(&aux, fp, fp2, no_mt_io? 1:2, idx_prefix);

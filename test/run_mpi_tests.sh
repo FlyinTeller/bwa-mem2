@@ -129,6 +129,17 @@ head -n 400000 "$OUT/r2.fq" > "$OUT/r2short.fq"
 reference peshort 8 -K $K "$D/ref" "$OUT/r1.fq" "$OUT/r2short.fq"
 mpi_case peshort 3 2 direct -K $K "$D/ref" "$OUT/r1.fq" "$OUT/r2short.fq"
 mpi_case il 2 2 direct -K $K -p "$D/ref" "<zcat $D/interleaved.fq.gz"
+# compressed and piped FASTQ: rank 0 inflates and sends text, the ranks parse it
+mpi_case pe 4 2 direct -K $K "$D/ref" "$D/r1.fq.gz" "$D/r2.fq.gz"
+grep -q "rank 0 inflates and sends the text" "$OUT/mpi_pe_np4_direct.log" \
+    && ok "compressed FASTQ was parsed by the ranks" || bad "compressed FASTQ was not parsed by the ranks"
+mpi_case pe 3 2 direct -K $K "$D/ref" "<zcat $D/r1.fq.gz" "<zcat $D/r2.fq.gz"
+BWA_MEM2_MPI_SCAN=0 mpi_case pe 3 2 direct -K $K "$D/ref" "$D/r1.fq.gz" "$D/r2.fq.gz"
+# FASTA reads: parsed by rank 0 as before
+awk 'NR % 4 == 1 {print ">" substr($0, 2)} NR % 4 == 2' "$OUT/se.fq" > "$OUT/se.fa"
+reference sefa 8 -K $K "$D/ref" "$OUT/se.fa"
+mpi_case sefa 3 2 direct -K $K "$D/ref" "$OUT/se.fa"
+rm -f "$OUT/se.fa"
 awk 'NR % 4 == 2 && NR > 4000 && NR < 4010 {print substr($0, 1, 50); print substr($0, 51); next} {print}' "$OUT/se.fq" > "$OUT/wrapped.fq"
 must_fail "plain FASTQ with wrapped lines" $MPIRUN -np 3 "$MPIBIN" mem -t 2 -K $K -o "$OUT/x.sam" "$D/ref" "$OUT/wrapped.fq"
 rm -f "$OUT"/*.fq
