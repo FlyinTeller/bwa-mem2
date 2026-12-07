@@ -19,6 +19,10 @@
            of all earlier batches are known. The result is one file in input
            order. If finished batches pile up on a rank, they are parked in a
            file under $BWA_MEM2_FAST_DIR (node-local disk), if that is set.
+           Ranks other than 0 write only whole 1 MiB blocks of the file;
+           the few bytes of a batch outside of these (its edges) are sent to
+           rank 0 and written there, so that no two nodes ever write into
+           the same page (needed for NFS, harmless elsewhere).
 
    Output, funnel mode (stdout or a pipe): ranks send their SAM text to
            rank 0, which writes the batches in order.
@@ -62,7 +66,7 @@
 #define MAX_HELD      2   /* batches a rank may hold: one in work, one queued */
 #define SPILL_IO_BUF  (16 << 20)
 
-enum { TAG_BATCH_HDR = 1, TAG_BATCH_DATA, TAG_DONE, TAG_SIZE, TAG_OFFSET,
+enum { TAG_BATCH_HDR = 1, TAG_BATCH_DATA, TAG_DONE, TAG_SIZE, TAG_OFFSET, TAG_EDGE,
        TAG_SAM_HDR, TAG_SAM_DATA, TAG_STATS };
 enum { OUT_FUNNEL = 0, OUT_DIRECT = 1 };
 
@@ -316,7 +320,17 @@ struct WEntry {
     int64_t k, size, off;
     char *buf;          /* NULL when the data is in the spill file */
     int64_t spill_off;
+    int64_t skip_head, skip_tail;   /* edge bytes that rank 0 writes instead */
 };
+
+/* Ranks other than 0 write only whole blocks of EDGE_ALIGN bytes. The bytes of
+   a batch before its first and after its last block boundary (its "edges") go
+   to rank 0, which writes them. Without this, two nodes would write into the
+   same page of the file. File systems without cluster-wide page consistency
+   (NFS) then lose data: a client that starts writing in the middle of a page
+   fills the head of that page with zeros, over what another node wrote there. */
+static const int64_t EDGE_ALIGN = 1 << 20;
+static const int EDGE_HDR = 4 * (int) sizeof(int64_t);  /* off, len, off, len */
 
 /* Writes finished batches of this rank into the shared output file. A batch is
  * submitted when it is mapped and becomes writable when its offset is known. */
@@ -363,6 +377,7 @@ struct Writer {
     {
         WEntry e;
         e.k = k; e.size = size; e.off = -1; e.buf = buf; e.spill_off = -1;
+        e.skip_head = e.skip_tail = 0;
 
         pthread_mutex_lock(&mu);
         bool spill = spill_on && ram_bytes > 0 && ram_bytes + size > cap;
@@ -390,7 +405,10 @@ struct Writer {
         pthread_mutex_unlock(&mu);
     }
 
-    void set_offset(int64_t k, int64_t off)
+    /* The batch k goes to offset off. With edge != NULL the edges of the batch
+       are not written here: they are put into *edge (EDGE_HDR bytes of header,
+       then the bytes) for rank 0. */
+    void set_offset(int64_t k, int64_t off, std::vector<char> *edge = NULL)
     {
         pthread_mutex_lock(&mu);
         std::map<int64_t, WEntry>::iterator it = pending.find(k);
@@ -401,6 +419,26 @@ struct Writer {
         WEntry e = it->second;
         pending.erase(it);
         e.off = off;
+        if (edge) {
+            int64_t end = off + e.size;
+            int64_t a = (off + EDGE_ALIGN - 1) / EDGE_ALIGN * EDGE_ALIGN;
+            if (a > end) a = end;
+            int64_t b = end / EDGE_ALIGN * EDGE_ALIGN;
+            if (b < a) b = a;
+            e.skip_head = a - off;
+            e.skip_tail = end - b;
+            int64_t hdr[4] = { off, e.skip_head, b, e.skip_tail };
+            edge->resize(EDGE_HDR + e.skip_head + e.skip_tail);
+            memcpy(&(*edge)[0], hdr, EDGE_HDR);
+            char *dst = &(*edge)[0] + EDGE_HDR;
+            if (e.buf) {
+                memcpy(dst, e.buf, e.skip_head);
+                memcpy(dst + e.skip_head, e.buf + e.size - e.skip_tail, e.skip_tail);
+            } else if (pread_all(spill_fd, dst, e.skip_head, e.spill_off) != 0 ||
+                       pread_all(spill_fd, dst + e.skip_head, e.skip_tail,
+                                 e.spill_off + e.size - e.skip_tail) != 0)
+                mpi_die("read from the spill file failed: %s", strerror(errno));
+        }
         ready.push_back(e);
         pthread_cond_broadcast(&cv);
         pthread_mutex_unlock(&mu);
@@ -428,15 +466,17 @@ struct Writer {
             pthread_mutex_unlock(&w->mu);
 
             double t = now_sec();
+            const int64_t body_end = e.size - e.skip_tail;
             if (e.buf) {
-                if (pwrite_all(w->fd, e.buf, e.size, e.off) != 0)
+                if (pwrite_all(w->fd, e.buf + e.skip_head, body_end - e.skip_head,
+                               e.off + e.skip_head) != 0)
                     mpi_die("write to the output file failed: %s", strerror(errno));
                 free(e.buf);
             } else {
                 if (iobuf == NULL) iobuf = (char *) malloc(SPILL_IO_BUF);
                 if (iobuf == NULL) mpi_die("out of memory");
-                for (int64_t done = 0; done < e.size; ) {
-                    int64_t n = e.size - done < SPILL_IO_BUF ? e.size - done : SPILL_IO_BUF;
+                for (int64_t done = e.skip_head; done < body_end; ) {
+                    int64_t n = body_end - done < SPILL_IO_BUF ? body_end - done : SPILL_IO_BUF;
                     if (pread_all(w->spill_fd, iobuf, n, e.spill_off + done) != 0)
                         mpi_die("read from the spill file failed: %s", strerror(errno));
                     if (pwrite_all(w->fd, iobuf, n, e.off + done) != 0)
@@ -477,6 +517,36 @@ struct Writer {
 };
 
 /************************* per-rank statistics *************************/
+
+/* On a rank other than 0: batch k has got its place; hand its edges to rank 0. */
+static void place_and_send_edges(Writer *wr, int64_t k, int64_t off)
+{
+    std::vector<char> edge;
+    wr->set_offset(k, off, &edge);
+    MPI_Send(&edge[0], (int) edge.size(), MPI_BYTE, 0, TAG_EDGE, MPI_COMM_WORLD);
+}
+
+/* On rank 0: write the edges of one batch of another rank, if a message is there. */
+static bool recv_edges(int fd, bool block)
+{
+    MPI_Status ms;
+    int flag = 1, n = 0;
+    if (block) MPI_Probe(MPI_ANY_SOURCE, TAG_EDGE, MPI_COMM_WORLD, &ms);
+    else MPI_Iprobe(MPI_ANY_SOURCE, TAG_EDGE, MPI_COMM_WORLD, &flag, &ms);
+    if (!flag) return false;
+    MPI_Get_count(&ms, MPI_BYTE, &n);
+    std::vector<char> edge(n);
+    MPI_Recv(&edge[0], n, MPI_BYTE, ms.MPI_SOURCE, TAG_EDGE, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    int64_t hdr[4];
+    if (n < EDGE_HDR) mpi_die("internal error: short edge message");
+    memcpy(hdr, &edge[0], EDGE_HDR);
+    if (hdr[1] < 0 || hdr[3] < 0 || EDGE_HDR + hdr[1] + hdr[3] != n)
+        mpi_die("internal error: malformed edge message");
+    const char *p = &edge[0] + EDGE_HDR;
+    if (pwrite_all(fd, p, hdr[1], hdr[0]) != 0 || pwrite_all(fd, p + hdr[1], hdr[3], hdr[2]) != 0)
+        mpi_die("write to the output file failed: %s", strerror(errno));
+    return true;
+}
 
 struct RankStats {
     double batches, reads, map_s, idle_s, outwait_s, write_s, bytes_written, bytes_spilled;
@@ -522,7 +592,7 @@ static void worker_main(ktp_aux_t *aux, worker_t &w, int mode, Writer *wr)
                     MPI_Iprobe(0, TAG_OFFSET, MPI_COMM_WORLD, &flag, MPI_STATUS_IGNORE);
                     if (flag) {
                         MPI_Recv(msg, 2, MPI_INT64_T, 0, TAG_OFFSET, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-                        wr->set_offset(msg[0], msg[1]);
+                        place_and_send_edges(wr, msg[0], msg[1]);
                         --awaiting;
                     } else usleep(1000);
                 }
@@ -535,7 +605,7 @@ static void worker_main(ktp_aux_t *aux, worker_t &w, int mode, Writer *wr)
         else if (ms.MPI_TAG == TAG_OFFSET) {
             int64_t msg[2];
             MPI_Recv(msg, 2, MPI_INT64_T, 0, TAG_OFFSET, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-            wr->set_offset(msg[0], msg[1]);
+            place_and_send_edges(wr, msg[0], msg[1]);
             --awaiting;
         }
         else if (ms.MPI_TAG == TAG_DONE) {
@@ -781,6 +851,7 @@ static void coordinator_main(ktp_aux_t *aux, worker_t &w, int mode, Writer *wr, 
     std::vector<int64_t> bsize;           /* SAM bytes per batch, -1 = not finished */
     std::vector<int> bowner;
     std::map<int64_t, char *> funnel;     /* finished batches waiting for their turn */
+    int64_t edges_due = 0;                /* edge messages still to come from other ranks */
     std::list<Outgoing *> outgoing;
     int64_t next_k = 0;                   /* first batch not yet placed in the output */
     int64_t offset = header_len;
@@ -843,6 +914,9 @@ static void coordinator_main(ktp_aux_t *aux, worker_t &w, int mode, Writer *wr, 
             progress = true;
         }
 
+        /* edges of batches that other ranks are writing */
+        while (edges_due > 0 && recv_edges(wr->fd, false)) { --edges_due; progress = true; }
+
         /* finished batches of rank 0 itself */
         LocalDone d;
         while (local.try_pop_done(d)) {
@@ -859,6 +933,7 @@ static void coordinator_main(ktp_aux_t *aux, worker_t &w, int mode, Writer *wr, 
                 else {
                     int64_t msg[2] = { next_k, offset };
                     MPI_Send(msg, 2, MPI_INT64_T, bowner[next_k], TAG_OFFSET, MPI_COMM_WORLD);
+                    ++edges_due;
                 }
             } else {
                 char *buf = funnel[next_k];
@@ -897,6 +972,7 @@ static void coordinator_main(ktp_aux_t *aux, worker_t &w, int mode, Writer *wr, 
     std::vector<RankStats> st(g_size);
     st[0] = local.st;
     if (mode == OUT_DIRECT) {
+        for (; edges_due > 0; --edges_due) recv_edges(wr->fd, true);
         wr->finish();
         st[0].write_s = wr->write_s;
         st[0].bytes_written = (double) wr->bytes_written;
