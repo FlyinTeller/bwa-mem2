@@ -34,6 +34,18 @@ endif
 
 EXE=		bwa-mem2
 #CXX=		icpc
+# compiler for the small launcher that picks the SIMD variant (never needs MPI)
+ifeq ($(origin LAUNCHER_CXX), undefined)
+	LAUNCHER_CXX:=	$(CXX)
+endif
+# MPI build of "mem":  make USE_MPI=1 [MPICXX=mpicxx]
+# Produces bwa-mem2-mpi. Run "make clean" when switching between the two builds.
+ifneq ($(USE_MPI),)
+	MPICXX?=	mpicxx
+	CXX=		$(MPICXX)
+	EXE=		bwa-mem2-mpi
+	CPPFLAGS+=	-DUSE_MPI
+endif
 ifeq ($(CXX), icpc)
 	CC= icc
 else ifeq ($(CXX), g++)
@@ -47,7 +59,7 @@ LIBS=		-lpthread -lm -lz -L. -lbwa  -Lext/safestringlib -lsafestring $(STATIC_GC
 OBJS=		src/fastmap.o src/main.o src/utils.o src/memcpy_bwamem.o src/kthread.o \
 			src/kstring.o src/ksw.o src/bwt.o src/ertindex.o src/bntseq.o src/bwamem.o src/ertseeding.o src/profiling.o src/bandedSWA.o \
 			src/FMI_search.o src/read_index_ele.o src/bwamem_pair.o src/kswv.o src/bwa.o \
-			src/bwamem_extra.o src/bwtbuild.o src/QSufSort.o src/bwt_gen.o src/rope.o src/rle.o src/is.o src/kopen.o src/bwtindex.o
+			src/bwamem_extra.o src/bwtbuild.o src/QSufSort.o src/bwt_gen.o src/rope.o src/rle.o src/is.o src/kopen.o src/bwtindex.o src/mpi_mem.o
 BWA_LIB=    libbwa.a
 SAFE_STR_LIB=    ext/safestringlib/libsafestring.a
 # safestringlib uses abort() and toupper() without including their headers, which is an error from GCC 14 on
@@ -104,16 +116,16 @@ all:$(EXE)
 
 multi:
 	rm -f src/*.o $(BWA_LIB); cd ext/safestringlib/ && $(MAKE) clean;
-	$(MAKE) arch=sse41    EXE=bwa-mem2.sse41    CXX=$(CXX) all
+	$(MAKE) arch=sse41    EXE=$(EXE).sse41    CXX=$(CXX) all
 	rm -f src/*.o $(BWA_LIB); cd ext/safestringlib/ && $(MAKE) clean;
-	$(MAKE) arch=sse42    EXE=bwa-mem2.sse42    CXX=$(CXX) all
+	$(MAKE) arch=sse42    EXE=$(EXE).sse42    CXX=$(CXX) all
 	rm -f src/*.o $(BWA_LIB); cd ext/safestringlib/ && $(MAKE) clean;
-	$(MAKE) arch=avx    EXE=bwa-mem2.avx    CXX=$(CXX) all
+	$(MAKE) arch=avx    EXE=$(EXE).avx    CXX=$(CXX) all
 	rm -f src/*.o $(BWA_LIB); cd ext/safestringlib/ && $(MAKE) clean;
-	$(MAKE) arch=avx2   EXE=bwa-mem2.avx2     CXX=$(CXX) all
+	$(MAKE) arch=avx2   EXE=$(EXE).avx2     CXX=$(CXX) all
 	rm -f src/*.o $(BWA_LIB); cd ext/safestringlib/ && $(MAKE) clean;
-	$(MAKE) arch=avx512 EXE=bwa-mem2.avx512bw CXX=$(CXX) all
-	$(CXX) -Wall -O3 src/runsimd.cpp -Iext/safestringlib/include -Lext/safestringlib/ -lsafestring $(STATIC_GCC) -o bwa-mem2
+	$(MAKE) arch=avx512 EXE=$(EXE).avx512bw CXX=$(CXX) all
+	$(LAUNCHER_CXX) -Wall -O3 src/runsimd.cpp -Iext/safestringlib/include -Lext/safestringlib/ -lsafestring $(STATIC_GCC) -o $(EXE)
 
 
 $(EXE):$(BWA_LIB) $(SAFE_STR_LIB) src/main.o
@@ -127,6 +139,7 @@ $(SAFE_STR_LIB):
 
 clean:
 	rm -fr src/*.o $(BWA_LIB) $(EXE) bwa-mem2.sse41 bwa-mem2.sse42 bwa-mem2.avx bwa-mem2.avx2 bwa-mem2.avx512bw
+	rm -fr bwa-mem2-mpi bwa-mem2-mpi.sse41 bwa-mem2-mpi.sse42 bwa-mem2-mpi.avx bwa-mem2-mpi.avx2 bwa-mem2-mpi.avx512bw
 	cd ext/safestringlib/ && $(MAKE) clean
 
 depend:

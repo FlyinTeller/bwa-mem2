@@ -42,7 +42,10 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <numa.h>
 #endif
 #include <sstream>
+#include <signal.h>
+#include <pthread.h>
 #include "fastmap.h"
+#include "mpi_mem.h"
 #include "FMI_search.h"
 
 #if AFF && (__linux__)
@@ -434,6 +437,78 @@ void memoryAlloc(ktp_aux_t *aux, worker_t &w, int32_t nreads, int32_t nthreads)
     w.useErt = 0;
 }
 
+/* Map one batch of reads. n_processed is the number of reads that precede this
+ * batch in the input; it must be the global count, as it seeds the tie-breaking
+ * between equally good hits. Used by the serial pipeline and by the MPI ranks. */
+void mem_process_batch(ktp_aux_t *aux, worker_t &w, mem_opt_t *opt,
+                       bseq1_t *seqs, int n_seqs, int64_t n_processed)
+{
+    static int task = 0;
+    if (w.nreads < n_seqs)
+    {
+        fprintf(stderr, "[0000] Reallocating initial memory allocations!!\n");
+        free(w.regs); free(w.chain_ar); free(w.seedBuf);
+        w.nreads = n_seqs;
+        w.regs = (mem_alnreg_v *) calloc(w.nreads, sizeof(mem_alnreg_v));
+        w.chain_ar = (mem_chain_v*) malloc (w.nreads * sizeof(mem_chain_v));
+        w.seedBuf = (mem_seed_t *) calloc(sizeof(mem_seed_t), w.nreads * AVG_SEEDS_PER_READ);
+        assert(w.regs != NULL); assert(w.chain_ar != NULL); assert(w.seedBuf != NULL);
+    }       
+                            
+    fprintf(stderr, "[0000] Calling mem_process_seqs.., task: %d\n", task++);
+
+    uint64_t tim = __rdtsc();
+    if (opt->flag & MEM_F_SMARTPE)
+    {
+        bseq1_t *sep[2];
+        int n_sep[2];
+        mem_opt_t tmp_opt = *opt;
+
+        bseq_classify(n_seqs, seqs, n_sep, sep);
+
+        fprintf(stderr, "[M::%s] %d single-end sequences; %d paired-end sequences.....\n",
+                __func__, n_sep[0], n_sep[1]);
+        
+        if (n_sep[0]) {
+            tmp_opt.flag &= ~MEM_F_PE;
+            /* single-end sequences, in the mixture */
+            mem_process_seqs(&tmp_opt,
+                             n_processed,
+                             n_sep[0],
+                             sep[0],
+                             0,
+                             w);
+            
+            for (int i = 0; i < n_sep[0]; ++i)
+                seqs[sep[0][i].id].sam = sep[0][i].sam;
+        }
+        if (n_sep[1]) {
+            tmp_opt.flag |= MEM_F_PE;
+            /* paired-end sequences, in the mixture */
+            mem_process_seqs(&tmp_opt,
+                             n_processed + n_sep[0],
+                             n_sep[1],
+                             sep[1],
+                             aux->pes0,
+                             w);
+                            
+            for (int i = 0; i < n_sep[1]; ++i)
+                seqs[sep[1][i].id].sam = sep[1][i].sam;
+        }
+        free(sep[0]); free(sep[1]);
+    }
+    else {
+        /* pure (single/paired-end), reads processing */
+        mem_process_seqs(opt,
+                         n_processed,
+                         n_seqs,
+                         seqs,
+                         aux->pes0,
+                         w);
+    }               
+    tprof[MEM_PROCESS2][0] += __rdtsc() - tim;
+}
+
 ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, worker_t &w)
 {
     ktp_aux_t *aux = (ktp_aux_t*) shared;
@@ -479,71 +554,7 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
     } // Step 0         
     else if (step == 1)  /* Step 2: Main processing-engine */
     {
-        static int task = 0;
-        if (w.nreads < ret->n_seqs)
-        {
-            fprintf(stderr, "[0000] Reallocating initial memory allocations!!\n");
-            free(w.regs); free(w.chain_ar); free(w.seedBuf);
-            w.nreads = ret->n_seqs;
-            w.regs = (mem_alnreg_v *) calloc(w.nreads, sizeof(mem_alnreg_v));
-            w.chain_ar = (mem_chain_v*) malloc (w.nreads * sizeof(mem_chain_v));
-            w.seedBuf = (mem_seed_t *) calloc(sizeof(mem_seed_t), w.nreads * AVG_SEEDS_PER_READ);
-            assert(w.regs != NULL); assert(w.chain_ar != NULL); assert(w.seedBuf != NULL);
-        }       
-                                
-        fprintf(stderr, "[0000] Calling mem_process_seqs.., task: %d\n", task++);
-
-        uint64_t tim = __rdtsc();
-        if (opt->flag & MEM_F_SMARTPE)
-        {
-            bseq1_t *sep[2];
-            int n_sep[2];
-            mem_opt_t tmp_opt = *opt;
-
-            bseq_classify(ret->n_seqs, ret->seqs, n_sep, sep);
-
-            fprintf(stderr, "[M::%s] %d single-end sequences; %d paired-end sequences.....\n",
-                    __func__, n_sep[0], n_sep[1]);
-            
-            if (n_sep[0]) {
-                tmp_opt.flag &= ~MEM_F_PE;
-                /* single-end sequences, in the mixture */
-                mem_process_seqs(&tmp_opt,
-                                 aux->n_processed,
-                                 n_sep[0],
-                                 sep[0],
-                                 0,
-                                 w);
-                
-                for (int i = 0; i < n_sep[0]; ++i)
-                    ret->seqs[sep[0][i].id].sam = sep[0][i].sam;
-            }
-            if (n_sep[1]) {
-                tmp_opt.flag |= MEM_F_PE;
-                /* paired-end sequences, in the mixture */
-                mem_process_seqs(&tmp_opt,
-                                 aux->n_processed + n_sep[0],
-                                 n_sep[1],
-                                 sep[1],
-                                 aux->pes0,
-                                 w);
-                                
-                for (int i = 0; i < n_sep[1]; ++i)
-                    ret->seqs[sep[1][i].id].sam = sep[1][i].sam;
-            }
-            free(sep[0]); free(sep[1]);
-        }
-        else {
-            /* pure (single/paired-end), reads processing */
-            mem_process_seqs(opt,
-                             aux->n_processed,
-                             ret->n_seqs,
-                             ret->seqs,
-                             aux->pes0,
-                             w);
-        }               
-        tprof[MEM_PROCESS2][0] += __rdtsc() - tim;
-                
+        mem_process_batch(aux, w, opt, ret->seqs, ret->n_seqs, aux->n_processed);
         aux->n_processed += ret->n_seqs;
         return ret;
     }           
@@ -570,6 +581,78 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
     } // step 2
     
     return 0;
+}
+
+/* Allocate the per-process mapping buffers (and load the ERT tables when
+ * ert_idx_prefix is given). Called once per process. */
+void mem_worker_init(ktp_aux_t *aux, worker_t &w, char *ert_idx_prefix)
+{
+    int32_t nthreads = aux->opt->n_threads;
+    int32_t nreads = aux->actual_chunk_size/ READ_LEN + 10;
+
+    w.nthreads = nthreads;
+    if (ert_idx_prefix) {
+        memoryAllocErt(aux, w, nreads, nthreads, ert_idx_prefix);
+    }
+    else {
+        memoryAlloc(aux, w, nreads, nthreads);
+    }
+    fprintf(stderr, "* Threads used (compute): %d\n", nthreads);
+
+    w.ref_string = aux->ref_string;
+    w.fmi = aux->fmi;
+    w.nreads  = nreads;
+}
+
+void mem_worker_destroy(worker_t &w, char *ert_idx_prefix)
+{
+    int32_t nthreads = w.nthreads;
+
+    /* Dealloc memory allcoated in the header section */    
+    free(w.chain_ar);
+    free(w.regs);
+    free(w.seedBuf);
+    
+    for(int l=0; l<nthreads; l++) {
+        _mm_free(w.mmc.seqBufLeftRef[l*CACHE_LINE]);
+        _mm_free(w.mmc.seqBufRightRef[l*CACHE_LINE]);
+        _mm_free(w.mmc.seqBufLeftQer[l*CACHE_LINE]);
+        _mm_free(w.mmc.seqBufRightQer[l*CACHE_LINE]);
+    }
+
+    for(int l=0; l<nthreads; l++) {
+        free(w.mmc.seqPairArrayAux[l]);
+        free(w.mmc.seqPairArrayLeft128[l]);
+        free(w.mmc.seqPairArrayRight128[l]);
+    }
+
+    if (ert_idx_prefix) {
+#if MMAP_ERT_INDEX
+        closeMemoryMappedFile(&w.kmerOffsetsFile);
+        closeMemoryMappedFile(&w.mltTableFile);
+#else
+        free(w.kmer_offsets);
+        free(w.mlt_table);
+#endif
+        for (int i = 0 ; i < nthreads; ++i) {
+            kv_destroy(w.smems[i * MAX_LINE_LEN]);
+            kv_destroy(w.hits_ar[i * MAX_LINE_LEN]);
+            _mm_free(w.mmc.lim[i]);
+        }
+        free(w.smems);
+        free(w.hits_ar);
+    }
+    else {
+        for(int l=0; l<nthreads; l++) {
+            _mm_free(w.mmc.matchArray[l]);
+            free(w.mmc.min_intv_ar[l]);
+            free(w.mmc.query_pos_ar[l]);
+            free(w.mmc.enc_qdb[l]);
+            free(w.mmc.rid[l]);
+            _mm_free(w.mmc.lim[l]);
+        }
+    }
+
 }
 
 static void *ktp_worker(void *data)
@@ -619,7 +702,6 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads, char
     worker_t     w;
     mem_opt_t   *opt = aux->opt;
     int32_t nthreads = opt->n_threads; // global variable for profiling!
-    w.nthreads = opt->n_threads;
     
 #if NUMA_ENABLED
     int  deno = 1;
@@ -704,26 +786,13 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads, char
     }
 #endif
     
-    int32_t nreads = aux->actual_chunk_size/ READ_LEN + 10;
-    
     /* All memory allocation */
-    if (ert_idx_prefix) {
-        memoryAllocErt(aux, w, nreads, nthreads, ert_idx_prefix);
-    }
-    else {
-        memoryAlloc(aux, w, nreads, nthreads);
-    }
-    fprintf(stderr, "* Threads used (compute): %d\n", nthreads);
+    mem_worker_init(aux, w, ert_idx_prefix);
     
     /* pipeline using pthreads */
     ktp_t aux_;
     int p_nt = pipe_threads; // 2;
     int n_steps = 3;
-    
-    w.ref_string = aux->ref_string;
-    w.fmi = aux->fmi;
-    w.nreads  = nreads;
-    // w.memSize = nreads;
     
     aux_.n_workers = p_nt;
     aux_.n_steps = n_steps;
@@ -767,50 +836,7 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads, char
     
     fprintf(stderr, "[0000] Computation ends..\n");
     
-    /* Dealloc memory allcoated in the header section */    
-    free(w.chain_ar);
-    free(w.regs);
-    free(w.seedBuf);
-    
-    for(int l=0; l<nthreads; l++) {
-        _mm_free(w.mmc.seqBufLeftRef[l*CACHE_LINE]);
-        _mm_free(w.mmc.seqBufRightRef[l*CACHE_LINE]);
-        _mm_free(w.mmc.seqBufLeftQer[l*CACHE_LINE]);
-        _mm_free(w.mmc.seqBufRightQer[l*CACHE_LINE]);
-    }
-
-    for(int l=0; l<nthreads; l++) {
-        free(w.mmc.seqPairArrayAux[l]);
-        free(w.mmc.seqPairArrayLeft128[l]);
-        free(w.mmc.seqPairArrayRight128[l]);
-    }
-
-    if (ert_idx_prefix) {
-#if MMAP_ERT_INDEX
-        closeMemoryMappedFile(&w.kmerOffsetsFile);
-        closeMemoryMappedFile(&w.mltTableFile);
-#else
-        free(w.kmer_offsets);
-        free(w.mlt_table);
-#endif
-        for (int i = 0 ; i < nthreads; ++i) {
-            kv_destroy(w.smems[i * MAX_LINE_LEN]);
-            kv_destroy(w.hits_ar[i * MAX_LINE_LEN]);
-            _mm_free(w.mmc.lim[i]);
-        }
-        free(w.smems);
-        free(w.hits_ar);
-    }
-    else {
-        for(int l=0; l<nthreads; l++) {
-            _mm_free(w.mmc.matchArray[l]);
-            free(w.mmc.min_intv_ar[l]);
-            free(w.mmc.query_pos_ar[l]);
-            free(w.mmc.enc_qdb[l]);
-            free(w.mmc.rid[l]);
-            _mm_free(w.mmc.lim[l]);
-        }
-    }
+    mem_worker_destroy(w, ert_idx_prefix);
 
     return 0;
 }
@@ -885,6 +911,73 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "Note: Please read the man page for detailed description of the command line and options.\n");
 }
 
+/* Decompression of a read file in a thread of its own: the thread inflates the
+ * file into a pipe and the FASTQ parser reads plain text from the other end.
+ * The parser and the decompression of each file then run in parallel. */
+typedef struct {
+    gzFile gz;      // the (possibly compressed) input
+    int wfd;        // write end of the pipe, -1 if no thread is used
+    pthread_t tid;
+} inflate_t;
+
+static void *inflate_worker(void *arg)
+{
+    inflate_t *f = (inflate_t*) arg;
+    const int sz = 1 << 20;
+    char *buf = (char*) malloc(sz);
+    assert(buf != NULL);
+    // a closed pipe must end this thread, not the program
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &set, 0);
+
+    int n, open_ = 1;
+    while (open_ && (n = err_gzread(f->gz, buf, sz)) > 0) {
+        char *p = buf;
+        while (n > 0) {
+            ssize_t r = write(f->wfd, p, n);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                open_ = 0;  // the parser has closed its end
+                break;
+            }
+            p += r; n -= r;
+        }
+    }
+    free(buf);
+    close(f->wfd);
+    return 0;
+}
+
+/* Returns the stream the parser has to read from. */
+static gzFile inflate_start(int fd, inflate_t *f, int use_thread)
+{
+    int pfd[2];
+    f->gz = gzdopen(fd, "r");
+    f->wfd = -1;
+    if (!use_thread || f->gz == 0 || pipe(pfd) != 0) return f->gz;
+#ifdef F_SETPIPE_SZ
+    if (fcntl(pfd[1], F_SETPIPE_SZ, 1 << 20) < 0) { /* keep the default size */ }
+#endif
+    gzbuffer(f->gz, 1 << 18);
+    f->wfd = pfd[1];
+    if (pthread_create(&f->tid, 0, inflate_worker, f) != 0) {
+        close(pfd[0]); close(pfd[1]);
+        f->wfd = -1;
+        return f->gz;
+    }
+    return gzdopen(pfd[0], "r");
+}
+
+static void inflate_stop(gzFile parser_fp, inflate_t *f)
+{
+    err_gzclose(parser_fp);
+    if (f->wfd < 0) return;  // no thread: parser_fp was the input itself
+    pthread_join(f->tid, 0);
+    err_gzclose(f->gz);
+}
+
 int main_mem(int argc, char *argv[])
 {
     int          i, c, ignore_alt = 0, no_mt_io = 0;
@@ -902,6 +995,10 @@ int main_mem(int argc, char *argv[])
     ktp_aux_t     aux;
     bool          is_o    = 0;
     uint8_t      *ref_string;
+    const char   *out_fn  = 0;
+    inflate_t     inf1, inf2;
+    // with MPI, only rank 0 reads the reads and opens the output
+    const bool    is_io_rank = mpi_mem_rank() == 0;
     
     memset_s(&aux, sizeof(ktp_aux_t), 0);
     memset_s(pes, 4 * sizeof(mem_pestat_t), 0);
@@ -929,11 +1026,14 @@ int main_mem(int argc, char *argv[])
             opt->n_threads = atoi(optarg), opt->n_threads = opt->n_threads > 1? opt->n_threads : 1, assert(opt->n_threads >= INT_MIN && opt->n_threads <= INT_MAX);
         else if (c == 'o' || c == 'f')
         {
-            is_o = 1;
-            aux.fp = fopen(optarg, "w");
-            if (aux.fp == NULL) {
-                fprintf(stderr, "Error: can't open %s input file\n", optarg);
-                exit(EXIT_FAILURE);
+            out_fn = optarg;
+            if (is_io_rank) {
+                is_o = 1;
+                aux.fp = fopen(optarg, "w");
+                if (aux.fp == NULL) {
+                    fprintf(stderr, "Error: can't open %s input file\n", optarg);
+                    exit(EXIT_FAILURE);
+                }
             }
             /*fclose(aux.fp);*/
         }
@@ -1199,6 +1299,12 @@ int main_mem(int argc, char *argv[])
         for (i = 0; i < aux.fmi->idx->bns->n_seqs; ++i)
             aux.fmi->idx->bns->anns[i].is_alt = 0;
 
+    if (!is_io_rank) {
+        // same decision as below, without opening the files
+        if (optind + 2 < argc) opt->flag |= MEM_F_PE;
+        aux.ks = aux.ks2 = 0;
+    }
+    else {
     /* READS file operations */
     ko = kopen(argv[optind + 1], &fd);
 	if (ko == 0) {
@@ -1212,7 +1318,7 @@ int main_mem(int argc, char *argv[])
         return 1;
     }
     // fp = gzopen(argv[optind + 1], "r");
-    fp = gzdopen(fd, "r");
+    fp = inflate_start(fd, &inf1, !no_mt_io);
     aux.ks = kseq_init(fp);
     
     // PAIRED_END
@@ -1230,8 +1336,8 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "[E::%s] failed to open file `%s'.\n", __func__, argv[optind + 2]);
                 free(opt);
                 free(ko);
-                err_gzclose(fp);
                 kseq_destroy(aux.ks);
+                inflate_stop(fp, &inf1);
                 if (is_o) 
                     fclose(aux.fp);             
                 delete aux.fmi;
@@ -1241,7 +1347,7 @@ int main_mem(int argc, char *argv[])
                 return 1;
             }            
             // fp2 = gzopen(argv[optind + 2], "r");
-            fp2 = gzdopen(fd2, "r");
+            fp2 = inflate_start(fd2, &inf2, !no_mt_io);
             aux.ks2 = kseq_init(fp2);
             opt->flag |= MEM_F_PE;
             assert(aux.ks2 != 0);
@@ -1249,6 +1355,7 @@ int main_mem(int argc, char *argv[])
     }
 
     bwa_print_sam_hdr(aux.fmi->idx->bns, hdr_line, aux.fp);
+    } // is_io_rank
 
     if (fixed_chunk_size > 0)
         aux.task_size = fixed_chunk_size;
@@ -1261,6 +1368,15 @@ int main_mem(int argc, char *argv[])
     tim = __rdtsc();
 
     /* Relay process function */
+#ifdef USE_MPI
+    if (is_io_rank && aux.fp == stdout)
+        fprintf(stderr, "[bwa-mem2-mpi] note: the SAM output goes to standard output and so through the MPI\n"
+                "[bwa-mem2-mpi] launcher. Launchers are not built for that amount of data (Open MPI's mpirun\n"
+                "[bwa-mem2-mpi] was seen to lose part of it). Use -o with a file or a named pipe instead.\n");
+    if (mpi_mem_size() > 1)
+        mpi_mem_run(&aux, idx_prefix, out_fn);
+    else
+#endif
     process(&aux, fp, fp2, no_mt_io? 1:2, idx_prefix);
     
     tprof[PROCESS][0] += __rdtsc() - tim;
@@ -1270,13 +1386,15 @@ int main_mem(int argc, char *argv[])
     _mm_free(ref_string);
     free(hdr_line);
     free(opt);
-    kseq_destroy(aux.ks);   
-    err_gzclose(fp); kclose(ko);
+    if (is_io_rank) {
+        kseq_destroy(aux.ks);
+        inflate_stop(fp, &inf1); kclose(ko);
+    }
 
     // PAIRED_END
     if (aux.ks2) {
         kseq_destroy(aux.ks2);
-        err_gzclose(fp2); kclose(ko2);
+        inflate_stop(fp2, &inf2); kclose(ko2);
     }
     
     if (is_o) {
@@ -1288,7 +1406,7 @@ int main_mem(int argc, char *argv[])
 
     /* Display runtime profiling stats */
     tprof[MEM][0] = __rdtsc() - tprof[MEM][0];
-    display_stats(nt);
+    if (is_io_rank) display_stats(nt);
     
     return 0;
 }

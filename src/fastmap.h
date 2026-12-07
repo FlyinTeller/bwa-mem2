@@ -79,4 +79,11 @@ void *kopen(const char *fn, int *_fd);
 int kclose(void *a);
 int main_mem(int argc, char *argv[]);
 
+/* Building blocks of the mem driver, shared by the serial pipeline and the
+ * MPI driver (mpi_mem.cpp). */
+void mem_worker_init(ktp_aux_t *aux, worker_t &w, char *ert_idx_prefix);
+void mem_worker_destroy(worker_t &w, char *ert_idx_prefix);
+void mem_process_batch(ktp_aux_t *aux, worker_t &w, mem_opt_t *opt,
+                       bseq1_t *seqs, int n_seqs, int64_t n_processed);
+
 #endif

@@ -3,3 +3,9 @@
 *.dSYM
 .*.swp
 a.out
+test/data/
+bwa-mem2
+bwa-mem2.*
+bwa-mem2-mpi
+bwa-mem2-mpi.*
+cluster_probe_*.txt

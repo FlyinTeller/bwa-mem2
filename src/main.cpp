@@ -30,6 +30,7 @@ Contacts: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@
 
 // ----------------------------------
 #include "main.h"
+#include "mpi_mem.h"
 
 #ifndef PACKAGE_VERSION
 #define PACKAGE_VERSION "2.2.1"
@@ -70,6 +71,9 @@ int main(int argc, char* argv[])
     }
     else if (strcmp(argv[1], "mem") == 0)
     {
+#ifdef USE_MPI
+        mpi_mem_init(&argc, &argv);
+#endif
         tprof[MEM][0] = __rdtsc();
         kstring_t pg = {0,0,0};
         extern char *bwa_pg;
@@ -99,6 +103,10 @@ int main(int argc, char* argv[])
         bwa_pg = pg.s;
         ret = main_mem(argc-1, argv+1);
         free(bwa_pg);
+#ifdef USE_MPI
+        if (ret == 0) mpi_mem_finalize(); // otherwise the exit handler aborts the MPI job
+        if (mpi_mem_rank() != 0) return ret;
+#endif
         
         /** Enable this return to avoid printing of the runtime profiling **/
         //return ret;

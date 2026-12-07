@@ -1,0 +1,997 @@
+/*************************************************************************************
+                           The MIT License
+
+   MPI driver for "bwa-mem2 mem".
+
+   Design
+   ------
+   One MPI rank per node; every rank maps with its own -t threads.
+
+   Input:  rank 0 reads the read files exactly like the serial program (same
+           batch boundaries) and hands whole batches to the ranks, each tagged
+           with its batch number k and with the number of reads that precede
+           it in the input. Rank 0 maps batches as well.
+
+   Output, direct mode (-o names a regular file, which must be visible from
+           all nodes): every rank writes the SAM text of its batches straight
+           into the output file. A rank reports only the size of a finished
+           batch to rank 0; rank 0 answers with the file offset once the sizes
+           of all earlier batches are known. The result is one file in input
+           order. If finished batches pile up on a rank, they are parked in a
+           file under $BWA_MEM2_FAST_DIR (node-local disk), if that is set.
+
+   Output, funnel mode (stdout or a pipe): ranks send their SAM text to
+           rank 0, which writes the batches in order.
+
+   With the same batch size (-K, or the same -t when -K is not given) the
+   output is byte-identical to that of the serial program.
+
+   Only the main thread of a rank calls MPI (MPI_THREAD_FUNNELED).
+*****************************************************************************************/
+
+#ifdef USE_MPI
+
+#define OMPI_SKIP_MPICXX 1
+#define MPICH_SKIP_MPICXX 1
+#include <mpi.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include <string.h>
+#include <errno.h>
+#include <signal.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <time.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <deque>
+#include <list>
+#include <map>
+#include <vector>
+
+#include "mpi_mem.h"
+
+/* Largest piece of one MPI message, in bytes (MPI counts are int). Larger
+ * messages are sent in several pieces. BWA_MEM2_MPI_PIECE_BYTES (read on
+ * rank 0) overrides it; that is meant for testing the multi-piece path. */
+#define MPI_MEM_PIECE_BYTES (1LL << 30)
+
+#define MAX_HELD      2   /* batches a rank may hold: one in work, one queued */
+#define SPILL_IO_BUF  (16 << 20)
+
+enum { TAG_BATCH_HDR = 1, TAG_BATCH_DATA, TAG_DONE, TAG_SIZE, TAG_OFFSET,
+       TAG_SAM_HDR, TAG_SAM_DATA, TAG_STATS };
+enum { OUT_FUNNEL = 0, OUT_DIRECT = 1 };
+
+static int g_rank = 0, g_size = 1;
+static int64_t g_piece = MPI_MEM_PIECE_BYTES;
+static volatile int g_inited = 0, g_finalized = 0;
+
+/************************* start-up, shut-down, errors *************************/
+
+static double now_sec(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static void mpi_die(const char *fmt, ...)
+{
+    va_list ap;
+    fprintf(stderr, "[bwa-mem2-mpi rank %d] ERROR: ", g_rank);
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "\n");
+    fflush(stderr);
+    g_finalized = 1; /* keep the atexit handler quiet */
+    MPI_Abort(MPI_COMM_WORLD, 1);
+    abort();
+}
+
+/* The program has many exit() calls on errors. Without this, the other ranks
+ * would wait forever for a rank that has left. */
+static void abort_job_at_exit(void)
+{
+    if (g_inited && !g_finalized) {
+        g_finalized = 1;
+        fprintf(stderr, "[bwa-mem2-mpi rank %d] exiting before the run is complete; "
+                "aborting the MPI job.\n", g_rank);
+        fflush(stderr);
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+}
+
+static void abort_job_on_signal(int sig)
+{
+    signal(sig, SIG_DFL);
+    if (g_inited && !g_finalized) {
+        static const char msg[] = "[bwa-mem2-mpi] fatal signal; aborting the MPI job.\n";
+        ssize_t r = write(2, msg, sizeof(msg) - 1);
+        (void) r;
+        g_finalized = 1;
+        alarm(10); /* in case MPI_Abort cannot complete from here */
+        MPI_Abort(MPI_COMM_WORLD, 128 + sig);
+    }
+    raise(sig);
+}
+
+void mpi_mem_init(int *argc, char ***argv)
+{
+    int provided = 0;
+    MPI_Init_thread(argc, argv, MPI_THREAD_FUNNELED, &provided);
+    MPI_Comm_rank(MPI_COMM_WORLD, &g_rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &g_size);
+    g_inited = 1;
+    atexit(abort_job_at_exit);
+    signal(SIGABRT, abort_job_on_signal);
+    signal(SIGSEGV, abort_job_on_signal);
+    signal(SIGBUS,  abort_job_on_signal);
+    signal(SIGFPE,  abort_job_on_signal);
+    if (provided < MPI_THREAD_FUNNELED && g_rank == 0)
+        fprintf(stderr, "[bwa-mem2-mpi] warning: the MPI library does not report support "
+                "for threads (MPI_THREAD_FUNNELED).\n");
+}
+
+void mpi_mem_finalize(void)
+{
+    if (g_inited && !g_finalized) {
+        g_finalized = 1;
+        MPI_Finalize();
+    }
+}
+
+int mpi_mem_rank(void) { return g_rank; }
+int mpi_mem_size(void) { return g_size; }
+
+/************************* messages larger than 2 GB *************************/
+
+/* A blob is sent as a header of four int64 {k, n_processed, n_seqs, nbytes}
+ * followed by the data in pieces of at most g_piece bytes. */
+
+struct Outgoing {
+    int64_t hdr[4];
+    char *buf;
+    std::vector<MPI_Request> reqs;
+};
+
+static Outgoing *isend_blob(int dest, int tag_hdr, int tag_data, int64_t k,
+                            int64_t n_processed, int64_t n_seqs, char *buf, int64_t nbytes)
+{
+    Outgoing *o = new Outgoing;
+    o->hdr[0] = k; o->hdr[1] = n_processed; o->hdr[2] = n_seqs; o->hdr[3] = nbytes;
+    o->buf = buf;
+    MPI_Request r;
+    MPI_Isend(o->hdr, 4, MPI_INT64_T, dest, tag_hdr, MPI_COMM_WORLD, &r);
+    o->reqs.push_back(r);
+    for (int64_t off = 0; off < nbytes; off += g_piece) {
+        int64_t n = nbytes - off < g_piece ? nbytes - off : g_piece;
+        MPI_Isend(buf + off, (int) n, MPI_BYTE, dest, tag_data, MPI_COMM_WORLD, &r);
+        o->reqs.push_back(r);
+    }
+    return o;
+}
+
+static void send_blob(int dest, int tag_hdr, int tag_data, int64_t k,
+                      int64_t n_processed, int64_t n_seqs, const char *buf, int64_t nbytes)
+{
+    int64_t hdr[4] = { k, n_processed, n_seqs, nbytes };
+    MPI_Send(hdr, 4, MPI_INT64_T, dest, tag_hdr, MPI_COMM_WORLD);
+    for (int64_t off = 0; off < nbytes; off += g_piece) {
+        int64_t n = nbytes - off < g_piece ? nbytes - off : g_piece;
+        MPI_Send(buf + off, (int) n, MPI_BYTE, dest, tag_data, MPI_COMM_WORLD);
+    }
+}
+
+static char *recv_blob(int src, int tag_hdr, int tag_data, int64_t hdr[4])
+{
+    MPI_Recv(hdr, 4, MPI_INT64_T, src, tag_hdr, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    int64_t nbytes = hdr[3];
+    char *buf = (char *) malloc(nbytes > 0 ? nbytes : 1);
+    if (buf == NULL) mpi_die("out of memory receiving %ld bytes", (long) nbytes);
+    for (int64_t off = 0; off < nbytes; off += g_piece) {
+        int64_t n = nbytes - off < g_piece ? nbytes - off : g_piece;
+        MPI_Recv(buf + off, (int) n, MPI_BYTE, src, tag_data, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    }
+    return buf;
+}
+
+/************************* batches on the wire *************************/
+
+static inline size_t slen0(const char *s) { return s ? strlen(s) : 0; }
+
+/* Layout: n x {int32 l_seq, int32 id}, then per read the NUL-terminated strings
+ * name, comment, seq, qual. A missing comment or qual is sent as "". */
+static char *pack_batch(const bseq1_t *seqs, int n, int64_t *nbytes)
+{
+    int64_t size = (int64_t) n * 2 * sizeof(int32_t);
+    for (int i = 0; i < n; ++i)
+        size += slen0(seqs[i].name) + slen0(seqs[i].comment)
+              + slen0(seqs[i].seq) + slen0(seqs[i].qual) + 4;
+    char *buf = (char *) malloc(size > 0 ? size : 1);
+    if (buf == NULL) mpi_die("out of memory packing a batch of %ld bytes", (long) size);
+    int32_t *meta = (int32_t *) buf;
+    char *p = buf + (int64_t) n * 2 * sizeof(int32_t);
+    for (int i = 0; i < n; ++i) {
+        meta[2*i] = seqs[i].l_seq;
+        meta[2*i + 1] = seqs[i].id;
+        const char *f[4] = { seqs[i].name, seqs[i].comment, seqs[i].seq, seqs[i].qual };
+        for (int j = 0; j < 4; ++j) {
+            size_t l = slen0(f[j]);
+            if (l) memcpy(p, f[j], l);
+            p[l] = 0;
+            p += l + 1;
+        }
+    }
+    *nbytes = size;
+    return buf;
+}
+
+static char *dup_field(const char *p, size_t l, int keep_empty)
+{
+    if (l == 0 && !keep_empty) return NULL;
+    char *s = (char *) malloc(l + 1);
+    if (s == NULL) mpi_die("out of memory unpacking a batch");
+    memcpy(s, p, l + 1);
+    return s;
+}
+
+static bseq1_t *unpack_batch(const char *buf, int n)
+{
+    bseq1_t *seqs = (bseq1_t *) malloc((n > 0 ? n : 1) * sizeof(bseq1_t));
+    if (seqs == NULL) mpi_die("out of memory unpacking a batch");
+    const int32_t *meta = (const int32_t *) buf;
+    const char *p = buf + (int64_t) n * 2 * sizeof(int32_t);
+    for (int i = 0; i < n; ++i) {
+        size_t l;
+        seqs[i].l_seq = meta[2*i];
+        seqs[i].id = meta[2*i + 1];
+        l = strlen(p); seqs[i].name    = dup_field(p, l, 1); p += l + 1;
+        l = strlen(p); seqs[i].comment = dup_field(p, l, 0); p += l + 1;
+        l = strlen(p); seqs[i].seq     = dup_field(p, l, 1); p += l + 1;
+        l = strlen(p); seqs[i].qual    = dup_field(p, l, 0); p += l + 1;
+        seqs[i].sam = NULL;
+    }
+    return seqs;
+}
+
+static void free_batch(bseq1_t *seqs, int n)
+{
+    for (int i = 0; i < n; ++i) {
+        free(seqs[i].name); free(seqs[i].comment);
+        free(seqs[i].seq); free(seqs[i].qual); free(seqs[i].sam);
+    }
+    free(seqs);
+}
+
+/* Map one batch and return its SAM text, in read order, as one buffer. */
+static char *map_batch(ktp_aux_t *aux, worker_t &w, bseq1_t *seqs, int n,
+                       int64_t n_processed, int64_t *nbytes)
+{
+    mem_process_batch(aux, w, aux->opt, seqs, n, n_processed);
+
+    int64_t size = 0;
+    for (int i = 0; i < n; ++i) size += slen0(seqs[i].sam);
+    char *buf = (char *) malloc(size > 0 ? size : 1);
+    if (buf == NULL) mpi_die("out of memory for %ld bytes of SAM output", (long) size);
+    char *p = buf;
+    for (int i = 0; i < n; ++i) {
+        size_t l = slen0(seqs[i].sam);
+        if (l) memcpy(p, seqs[i].sam, l);
+        p += l;
+    }
+    free_batch(seqs, n);
+    *nbytes = size;
+    return buf;
+}
+
+/************************* direct output *************************/
+
+static int pwrite_all(int fd, const char *buf, int64_t n, int64_t off)
+{
+    while (n > 0) {
+        ssize_t r = pwrite(fd, buf, n, off);
+        if (r < 0) { if (errno == EINTR) continue; return -1; }
+        buf += r; off += r; n -= r;
+    }
+    return 0;
+}
+
+static int pread_all(int fd, char *buf, int64_t n, int64_t off)
+{
+    while (n > 0) {
+        ssize_t r = pread(fd, buf, n, off);
+        if (r < 0) { if (errno == EINTR) continue; return -1; }
+        if (r == 0) { errno = EIO; return -1; }
+        buf += r; off += r; n -= r;
+    }
+    return 0;
+}
+
+struct WEntry {
+    int64_t k, size, off;
+    char *buf;          /* NULL when the data is in the spill file */
+    int64_t spill_off;
+};
+
+/* Writes finished batches of this rank into the shared output file. A batch is
+ * submitted when it is mapped and becomes writable when its offset is known. */
+struct Writer {
+    int fd;
+    int spill_fd;                /* -1 if there is no spill file */
+    bool spill_on;               /* park new batches in the spill file */
+    int64_t cap;                 /* bytes of SAM text kept in memory */
+    pthread_t tid;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    std::map<int64_t, WEntry> pending;   /* offset not known yet */
+    std::deque<WEntry> ready;
+    int64_t ram_bytes, spill_end;
+    int ram_entries, spill_live;
+    bool stop;
+    double write_s;
+    int64_t bytes_written, bytes_spilled;
+
+    Writer(int fd_, int64_t cap_, const char *fast_dir)
+        : fd(fd_), spill_fd(-1), spill_on(false), cap(cap_), ram_bytes(0), spill_end(0),
+          ram_entries(0), spill_live(0), stop(false), write_s(0),
+          bytes_written(0), bytes_spilled(0)
+    {
+        pthread_mutex_init(&mu, 0);
+        pthread_cond_init(&cv, 0);
+        if (fast_dir && *fast_dir) {
+            char host[256] = "host", path[4096];
+            gethostname(host, sizeof(host) - 1);
+            snprintf(path, sizeof(path), "%s/bwa-mem2-mpi.spill.%s.%ld",
+                     fast_dir, host, (long) getpid());
+            spill_fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+            if (spill_fd < 0)
+                mpi_die("cannot create a spill file in BWA_MEM2_FAST_DIR=%s: %s",
+                        fast_dir, strerror(errno));
+            unlink(path); /* the space is released when the process ends, however it ends */
+            spill_on = true;
+        }
+        if (pthread_create(&tid, 0, Writer::run, this) != 0)
+            mpi_die("cannot start the output thread");
+    }
+
+    void submit(int64_t k, char *buf, int64_t size)
+    {
+        WEntry e;
+        e.k = k; e.size = size; e.off = -1; e.buf = buf; e.spill_off = -1;
+
+        pthread_mutex_lock(&mu);
+        bool spill = spill_on && ram_bytes > 0 && ram_bytes + size > cap;
+        if (spill) { e.spill_off = spill_end; spill_end += size; ++spill_live; }
+        else       { ram_bytes += size; ++ram_entries; }
+        pthread_mutex_unlock(&mu);
+
+        if (spill) {
+            if (pwrite_all(spill_fd, buf, size, e.spill_off) == 0) {
+                free(buf);
+                e.buf = NULL;
+            } else {
+                fprintf(stderr, "[bwa-mem2-mpi rank %d] warning: cannot write to the spill file "
+                        "(%s); keeping output in memory from now on.\n", g_rank, strerror(errno));
+                pthread_mutex_lock(&mu);
+                --spill_live; ram_bytes += size; ++ram_entries;
+                spill_on = false;  /* batches already parked are still read back */
+                pthread_mutex_unlock(&mu);
+                e.spill_off = -1;
+            }
+        }
+        pthread_mutex_lock(&mu);
+        if (e.buf == NULL) bytes_spilled += size;
+        pending[k] = e;
+        pthread_mutex_unlock(&mu);
+    }
+
+    void set_offset(int64_t k, int64_t off)
+    {
+        pthread_mutex_lock(&mu);
+        std::map<int64_t, WEntry>::iterator it = pending.find(k);
+        if (it == pending.end()) {
+            pthread_mutex_unlock(&mu);
+            mpi_die("internal error: offset for unknown batch %ld", (long) k);
+        }
+        WEntry e = it->second;
+        pending.erase(it);
+        e.off = off;
+        ready.push_back(e);
+        pthread_cond_broadcast(&cv);
+        pthread_mutex_unlock(&mu);
+    }
+
+    /* True while the mapper should pause because too much output is waiting. */
+    bool must_wait()
+    {
+        pthread_mutex_lock(&mu);
+        bool r = ram_bytes > cap && ram_entries > 1;
+        pthread_mutex_unlock(&mu);
+        return r;
+    }
+
+    static void *run(void *arg)
+    {
+        Writer *w = (Writer *) arg;
+        char *iobuf = NULL;
+        pthread_mutex_lock(&w->mu);
+        for (;;) {
+            while (w->ready.empty() && !w->stop) pthread_cond_wait(&w->cv, &w->mu);
+            if (w->ready.empty()) break;
+            WEntry e = w->ready.front();
+            w->ready.pop_front();
+            pthread_mutex_unlock(&w->mu);
+
+            double t = now_sec();
+            if (e.buf) {
+                if (pwrite_all(w->fd, e.buf, e.size, e.off) != 0)
+                    mpi_die("write to the output file failed: %s", strerror(errno));
+                free(e.buf);
+            } else {
+                if (iobuf == NULL) iobuf = (char *) malloc(SPILL_IO_BUF);
+                if (iobuf == NULL) mpi_die("out of memory");
+                for (int64_t done = 0; done < e.size; ) {
+                    int64_t n = e.size - done < SPILL_IO_BUF ? e.size - done : SPILL_IO_BUF;
+                    if (pread_all(w->spill_fd, iobuf, n, e.spill_off + done) != 0)
+                        mpi_die("read from the spill file failed: %s", strerror(errno));
+                    if (pwrite_all(w->fd, iobuf, n, e.off + done) != 0)
+                        mpi_die("write to the output file failed: %s", strerror(errno));
+                    done += n;
+                }
+            }
+            t = now_sec() - t;
+
+            pthread_mutex_lock(&w->mu);
+            w->write_s += t;
+            w->bytes_written += e.size;
+            if (e.buf) { w->ram_bytes -= e.size; --w->ram_entries; }
+            else if (--w->spill_live == 0) {
+                /* nothing parked any more: give the space back */
+                w->spill_end = 0;
+                if (ftruncate(w->spill_fd, 0) != 0) { /* not fatal */ }
+            }
+        }
+        pthread_mutex_unlock(&w->mu);
+        free(iobuf);
+        return 0;
+    }
+
+    /* Write out everything that is left and close the file. */
+    void finish()
+    {
+        pthread_mutex_lock(&mu);
+        stop = true;
+        pthread_cond_broadcast(&cv);
+        pthread_mutex_unlock(&mu);
+        pthread_join(tid, 0);
+        if (!pending.empty())
+            mpi_die("internal error: %ld batches never got an offset", (long) pending.size());
+        if (fsync(fd) != 0) mpi_die("fsync of the output file failed: %s", strerror(errno));
+        if (close(fd) != 0) mpi_die("close of the output file failed: %s", strerror(errno));
+    }
+};
+
+/************************* per-rank statistics *************************/
+
+struct RankStats {
+    double batches, reads, map_s, idle_s, outwait_s, write_s, bytes_written, bytes_spilled;
+    RankStats() : batches(0), reads(0), map_s(0), idle_s(0), outwait_s(0),
+                  write_s(0), bytes_written(0), bytes_spilled(0) {}
+};
+#define N_STATS ((int) (sizeof(RankStats) / sizeof(double)))
+
+/************************* ranks 1..N-1 *************************/
+
+static void worker_main(ktp_aux_t *aux, worker_t &w, int mode, Writer *wr)
+{
+    RankStats st;
+    bool done = false;
+    int64_t awaiting = 0;  /* own batches whose offset has not arrived */
+
+    while (!(done && awaiting == 0)) {
+        MPI_Status ms;
+        double t = now_sec();
+        MPI_Probe(0, MPI_ANY_TAG, MPI_COMM_WORLD, &ms);
+        st.idle_s += now_sec() - t;
+
+        if (ms.MPI_TAG == TAG_BATCH_HDR) {
+            int64_t hdr[4], size = 0;
+            char *buf = recv_blob(0, TAG_BATCH_HDR, TAG_BATCH_DATA, hdr);
+            int n = (int) hdr[2];
+            bseq1_t *seqs = unpack_batch(buf, n);
+            free(buf);
+
+            t = now_sec();
+            char *sam = map_batch(aux, w, seqs, n, hdr[1], &size);
+            st.map_s += now_sec() - t;
+            st.batches += 1; st.reads += n;
+
+            t = now_sec();
+            if (mode == OUT_DIRECT) {
+                wr->submit(hdr[0], sam, size);
+                int64_t msg[2] = { hdr[0], size };
+                MPI_Send(msg, 2, MPI_INT64_T, 0, TAG_SIZE, MPI_COMM_WORLD);
+                ++awaiting;
+                while (wr->must_wait()) {
+                    int flag = 0;
+                    MPI_Iprobe(0, TAG_OFFSET, MPI_COMM_WORLD, &flag, MPI_STATUS_IGNORE);
+                    if (flag) {
+                        MPI_Recv(msg, 2, MPI_INT64_T, 0, TAG_OFFSET, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                        wr->set_offset(msg[0], msg[1]);
+                        --awaiting;
+                    } else usleep(1000);
+                }
+            } else {
+                send_blob(0, TAG_SAM_HDR, TAG_SAM_DATA, hdr[0], 0, n, sam, size);
+                free(sam);
+            }
+            st.outwait_s += now_sec() - t;
+        }
+        else if (ms.MPI_TAG == TAG_OFFSET) {
+            int64_t msg[2];
+            MPI_Recv(msg, 2, MPI_INT64_T, 0, TAG_OFFSET, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+            wr->set_offset(msg[0], msg[1]);
+            --awaiting;
+        }
+        else if (ms.MPI_TAG == TAG_DONE) {
+            MPI_Recv(0, 0, MPI_BYTE, 0, TAG_DONE, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+            done = true;
+        }
+        else mpi_die("internal error: unexpected message tag %d", ms.MPI_TAG);
+    }
+
+    if (wr) {
+        wr->finish();
+        st.write_s = wr->write_s;
+        st.bytes_written = (double) wr->bytes_written;
+        st.bytes_spilled = (double) wr->bytes_spilled;
+    }
+    MPI_Send(&st, N_STATS, MPI_DOUBLE, 0, TAG_STATS, MPI_COMM_WORLD);
+}
+
+/************************* rank 0 *************************/
+
+struct Batch {
+    int64_t k, n_processed;
+    int n;
+    bseq1_t *seqs;
+};
+
+/* Reads batches ahead of the dispatcher, with the reader of the serial program. */
+struct Reader {
+    ktp_aux_t *aux;
+    pthread_t tid;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    std::deque<Batch> q;
+    bool eof;
+    double busy_s, blocked_s;
+    int64_t batches, reads;
+
+    explicit Reader(ktp_aux_t *aux_) : aux(aux_), eof(false), busy_s(0), blocked_s(0),
+                                       batches(0), reads(0)
+    {
+        pthread_mutex_init(&mu, 0);
+        pthread_cond_init(&cv, 0);
+        if (pthread_create(&tid, 0, Reader::run, this) != 0)
+            mpi_die("cannot start the reader thread");
+    }
+
+    static void *run(void *arg)
+    {
+        Reader *r = (Reader *) arg;
+        ktp_aux_t *aux = r->aux;
+        for (;;) {
+            Batch b;
+            int64_t sz = 0;
+            double t = now_sec();
+            b.seqs = bseq_read_orig(aux->task_size, &b.n, aux->ks, aux->ks2, &sz);
+            t = now_sec() - t;
+            if (b.seqs == 0) {
+                pthread_mutex_lock(&r->mu);
+                r->busy_s += t;
+                r->eof = true;
+                pthread_mutex_unlock(&r->mu);
+                break;
+            }
+            for (int i = 0; i < b.n; ++i) {
+                b.seqs[i].sam = 0;  // not set by the reader
+                if (!aux->copy_comment) {
+                    free(b.seqs[i].comment);
+                    b.seqs[i].comment = 0;
+                }
+            }
+            fprintf(stderr, "[0000] read_chunk: %ld, work_chunk_size: %ld, nseq: %d\n",
+                    (long) aux->task_size, (long) sz, b.n);
+
+            pthread_mutex_lock(&r->mu);
+            r->busy_s += t;
+            b.k = r->batches;
+            b.n_processed = r->reads;
+            r->batches += 1;
+            r->reads += b.n;
+            t = now_sec();
+            while (r->q.size() >= 2) pthread_cond_wait(&r->cv, &r->mu);
+            r->blocked_s += now_sec() - t;
+            r->q.push_back(b);
+            pthread_mutex_unlock(&r->mu);
+        }
+        return 0;
+    }
+
+    bool try_pop(Batch &b)
+    {
+        pthread_mutex_lock(&mu);
+        bool ok = !q.empty();
+        if (ok) { b = q.front(); q.pop_front(); pthread_cond_broadcast(&cv); }
+        pthread_mutex_unlock(&mu);
+        return ok;
+    }
+
+    bool has_batch()
+    {
+        pthread_mutex_lock(&mu);
+        bool r = !q.empty();
+        pthread_mutex_unlock(&mu);
+        return r;
+    }
+
+    bool finished()
+    {
+        pthread_mutex_lock(&mu);
+        bool r = eof && q.empty();
+        pthread_mutex_unlock(&mu);
+        return r;
+    }
+};
+
+struct LocalDone {
+    int64_t k, size;
+    char *buf;   /* SAM text in funnel mode, NULL in direct mode */
+};
+
+/* Rank 0's own mapper. It runs in a thread so that the main thread stays free
+ * to serve the other ranks. */
+struct LocalMapper {
+    ktp_aux_t *aux;
+    worker_t *w;
+    int mode;
+    Writer *wr;
+    pthread_t tid;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    std::deque<Batch> in;
+    std::deque<LocalDone> out;
+    bool stop;
+    RankStats st;
+
+    LocalMapper(ktp_aux_t *aux_, worker_t *w_, int mode_, Writer *wr_)
+        : aux(aux_), w(w_), mode(mode_), wr(wr_), stop(false)
+    {
+        pthread_mutex_init(&mu, 0);
+        pthread_cond_init(&cv, 0);
+        if (pthread_create(&tid, 0, LocalMapper::run, this) != 0)
+            mpi_die("cannot start the mapper thread");
+    }
+
+    static void *run(void *arg)
+    {
+        LocalMapper *m = (LocalMapper *) arg;
+        for (;;) {
+            double t = now_sec();
+            pthread_mutex_lock(&m->mu);
+            while (m->in.empty() && !m->stop) pthread_cond_wait(&m->cv, &m->mu);
+            if (m->in.empty()) { pthread_mutex_unlock(&m->mu); break; }
+            Batch b = m->in.front();
+            m->in.pop_front();
+            m->st.idle_s += now_sec() - t;
+            pthread_mutex_unlock(&m->mu);
+
+            LocalDone d;
+            d.k = b.k;
+            t = now_sec();
+            char *sam = map_batch(m->aux, *m->w, b.seqs, b.n, b.n_processed, &d.size);
+            double map_s = now_sec() - t;
+
+            if (m->mode == OUT_DIRECT) { m->wr->submit(d.k, sam, d.size); d.buf = NULL; }
+            else d.buf = sam;
+
+            pthread_mutex_lock(&m->mu);
+            m->st.map_s += map_s;
+            m->st.batches += 1; m->st.reads += b.n;
+            m->out.push_back(d);
+            pthread_mutex_unlock(&m->mu);
+
+            if (m->mode == OUT_DIRECT) {
+                t = now_sec();
+                while (m->wr->must_wait()) usleep(1000);
+                t = now_sec() - t;
+                pthread_mutex_lock(&m->mu);
+                m->st.outwait_s += t;
+                pthread_mutex_unlock(&m->mu);
+            }
+        }
+        return 0;
+    }
+
+    void push(const Batch &b)
+    {
+        pthread_mutex_lock(&mu);
+        in.push_back(b);
+        pthread_cond_broadcast(&cv);
+        pthread_mutex_unlock(&mu);
+    }
+
+    bool try_pop_done(LocalDone &d)
+    {
+        pthread_mutex_lock(&mu);
+        bool ok = !out.empty();
+        if (ok) { d = out.front(); out.pop_front(); }
+        pthread_mutex_unlock(&mu);
+        return ok;
+    }
+
+    void finish()
+    {
+        pthread_mutex_lock(&mu);
+        stop = true;
+        pthread_cond_broadcast(&cv);
+        pthread_mutex_unlock(&mu);
+        pthread_join(tid, 0);
+    }
+};
+
+static void print_report(const std::vector<RankStats> &st, const Reader &rd, double wall, int mode)
+{
+    double reads = 0;
+    fprintf(stderr, "\n[bwa-mem2-mpi] ---------------- run summary ----------------\n");
+    fprintf(stderr, "[bwa-mem2-mpi] ranks: %d, output: %s\n", g_size,
+            mode == OUT_DIRECT ? "every rank writes into the output file"
+                               : "sent to rank 0 (output is not a regular file)");
+    fprintf(stderr, "[bwa-mem2-mpi] %4s %8s %12s %9s %9s %9s %9s %11s %11s\n", "rank", "batches",
+            "reads", "map_s", "idle_s", "outwait_s", "write_s", "written_GB", "spilled_GB");
+    for (size_t r = 0; r < st.size(); ++r) {
+        const RankStats &s = st[r];
+        reads += s.reads;
+        fprintf(stderr, "[bwa-mem2-mpi] %4d %8.0f %12.0f %9.1f %9.1f %9.1f %9.1f %11.3f %11.3f\n",
+                (int) r, s.batches, s.reads, s.map_s, s.idle_s, s.outwait_s, s.write_s,
+                s.bytes_written / 1e9, s.bytes_spilled / 1e9);
+    }
+    fprintf(stderr, "[bwa-mem2-mpi] reader on rank 0: %.1f s reading, %.1f s waiting for the "
+            "mappers, %ld batches\n", rd.busy_s, rd.blocked_s, (long) rd.batches);
+    fprintf(stderr, "[bwa-mem2-mpi] mapping phase: %.1f s wall, %.0f reads, %.0f reads/s\n",
+            wall, reads, wall > 0 ? reads / wall : 0);
+    fprintf(stderr, "[bwa-mem2-mpi] (idle_s high: ranks waited for input; reader waiting high: "
+            "mapping is the limit;\n[bwa-mem2-mpi]  outwait_s high: output is the limit)\n");
+    fprintf(stderr, "[bwa-mem2-mpi] ---------------------------------------------\n\n");
+}
+
+static void coordinator_main(ktp_aux_t *aux, worker_t &w, int mode, Writer *wr, int64_t header_len)
+{
+    double t_start = now_sec();
+    Reader reader(aux);
+    LocalMapper local(aux, &w, mode, wr);
+
+    std::vector<int> held(g_size, 0);     /* batches given to a rank, not yet finished */
+    std::vector<int64_t> bsize;           /* SAM bytes per batch, -1 = not finished */
+    std::vector<int> bowner;
+    std::map<int64_t, char *> funnel;     /* finished batches waiting for their turn */
+    std::list<Outgoing *> outgoing;
+    int64_t next_k = 0;                   /* first batch not yet placed in the output */
+    int64_t offset = header_len;
+    const int64_t window = 2LL * g_size + 2;
+    bool done_sent = false;
+
+    for (;;) {
+        bool progress = false;
+
+        /* hand out batches */
+        while ((int64_t) bsize.size() - next_k < window && reader.has_batch()) {
+            int r = -1;
+            for (int i = 1; i <= g_size; ++i) {   /* least loaded rank; rank 0 last */
+                int c = i % g_size;
+                if (held[c] < MAX_HELD && (r < 0 || held[c] < held[r])) r = c;
+            }
+            if (r < 0) break;
+            Batch b;
+            if (!reader.try_pop(b)) break;
+            bsize.push_back(-1);
+            bowner.push_back(r);
+            ++held[r];
+            if (r == 0) local.push(b);
+            else {
+                int64_t nbytes = 0;
+                char *buf = pack_batch(b.seqs, b.n, &nbytes);
+                free_batch(b.seqs, b.n);
+                outgoing.push_back(isend_blob(r, TAG_BATCH_HDR, TAG_BATCH_DATA, b.k,
+                                              b.n_processed, b.n, buf, nbytes));
+            }
+            progress = true;
+        }
+
+        if (!done_sent && reader.finished()) {
+            for (int r = 1; r < g_size; ++r)
+                MPI_Send(0, 0, MPI_BYTE, r, TAG_DONE, MPI_COMM_WORLD);
+            done_sent = true;
+            progress = true;
+        }
+
+        /* finished batches of the other ranks */
+        for (;;) {
+            int flag = 0;
+            MPI_Status ms;
+            MPI_Iprobe(MPI_ANY_SOURCE, mode == OUT_DIRECT ? TAG_SIZE : TAG_SAM_HDR,
+                       MPI_COMM_WORLD, &flag, &ms);
+            if (!flag) break;
+            int src = ms.MPI_SOURCE;
+            if (mode == OUT_DIRECT) {
+                int64_t msg[2];
+                MPI_Recv(msg, 2, MPI_INT64_T, src, TAG_SIZE, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                bsize[msg[0]] = msg[1];
+            } else {
+                int64_t hdr[4];
+                char *buf = recv_blob(src, TAG_SAM_HDR, TAG_SAM_DATA, hdr);
+                bsize[hdr[0]] = hdr[3];
+                funnel[hdr[0]] = buf;
+            }
+            --held[src];
+            progress = true;
+        }
+
+        /* finished batches of rank 0 itself */
+        LocalDone d;
+        while (local.try_pop_done(d)) {
+            bsize[d.k] = d.size;
+            if (mode == OUT_FUNNEL) funnel[d.k] = d.buf;
+            --held[0];
+            progress = true;
+        }
+
+        /* place batches in the output, in input order */
+        while (next_k < (int64_t) bsize.size() && bsize[next_k] >= 0) {
+            if (mode == OUT_DIRECT) {
+                if (bowner[next_k] == 0) wr->set_offset(next_k, offset);
+                else {
+                    int64_t msg[2] = { next_k, offset };
+                    MPI_Send(msg, 2, MPI_INT64_T, bowner[next_k], TAG_OFFSET, MPI_COMM_WORLD);
+                }
+            } else {
+                char *buf = funnel[next_k];
+                funnel.erase(next_k);
+                if (bsize[next_k] > 0 &&
+                    fwrite(buf, 1, bsize[next_k], aux->fp) != (size_t) bsize[next_k])
+                    mpi_die("write to the output failed: %s", strerror(errno));
+                free(buf);
+            }
+            offset += bsize[next_k];
+            ++next_k;
+            progress = true;
+        }
+
+        /* release batches that have been delivered */
+        for (std::list<Outgoing *>::iterator it = outgoing.begin(); it != outgoing.end(); ) {
+            int flag = 0;
+            Outgoing *o = *it;
+            MPI_Testall((int) o->reqs.size(), &o->reqs[0], &flag, MPI_STATUSES_IGNORE);
+            if (flag) {
+                free(o->buf);
+                delete o;
+                it = outgoing.erase(it);
+                progress = true;
+            } else ++it;
+        }
+
+        if (done_sent && next_k == (int64_t) bsize.size() && outgoing.empty()) break;
+        if (!progress) usleep(200);
+    }
+
+    pthread_join(reader.tid, 0);
+    local.finish();
+    aux->n_processed = reader.reads;
+
+    std::vector<RankStats> st(g_size);
+    st[0] = local.st;
+    if (mode == OUT_DIRECT) {
+        wr->finish();
+        st[0].write_s = wr->write_s;
+        st[0].bytes_written = (double) wr->bytes_written;
+        st[0].bytes_spilled = (double) wr->bytes_spilled;
+    } else if (fflush(aux->fp) != 0)
+        mpi_die("write to the output failed: %s", strerror(errno));
+
+    for (int r = 1; r < g_size; ++r)
+        MPI_Recv(&st[r], N_STATS, MPI_DOUBLE, r, TAG_STATS, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+
+    print_report(st, reader, now_sec() - t_start, mode);
+}
+
+/************************* entry point *************************/
+
+static uint64_t fnv1a(const char *p, int64_t n)
+{
+    uint64_t h = 1469598103934665603ULL;
+    for (int64_t i = 0; i < n; ++i) { h ^= (unsigned char) p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
+int mpi_mem_run(ktp_aux_t *aux, char *ert_idx_prefix, const char *out_fn)
+{
+    worker_t w;
+    mem_worker_init(aux, w, ert_idx_prefix);
+
+    /* Rank 0 decides how the output is written and tells the others. */
+    /* info: mode, header length, header checksum, message piece size,
+     * output memory cap in bytes, length of rank 0's BWA_MEM2_FAST_DIR */
+    int64_t info[6] = { OUT_FUNNEL, 0, 0, MPI_MEM_PIECE_BYTES, 4096LL << 20, 0 };
+    char fast_dir[4096] = "";
+    char *header = NULL;
+    if (g_rank == 0) {
+        struct stat sb;
+        const char *e;
+        if ((e = getenv("BWA_MEM2_MPI_PIECE_BYTES")) && atol(e) > 0 && atol(e) <= MPI_MEM_PIECE_BYTES)
+            info[3] = atol(e);
+        if ((e = getenv("BWA_MEM2_OUTBUF_MB")) && atol(e) > 0)
+            info[4] = atol(e) * (1LL << 20);
+        if ((e = getenv("BWA_MEM2_FAST_DIR")) && strlen(e) < sizeof(fast_dir)) {
+            strcpy(fast_dir, e);
+            info[5] = (int64_t) strlen(e);
+        }
+        if (fflush(aux->fp) != 0) mpi_die("write to the output failed: %s", strerror(errno));
+        if (out_fn && aux->fp != stdout && fstat(fileno(aux->fp), &sb) == 0 && S_ISREG(sb.st_mode)) {
+            if (fsync(fileno(aux->fp)) != 0)
+                mpi_die("fsync of %s failed: %s", out_fn, strerror(errno));
+            info[0] = OUT_DIRECT;
+            info[1] = (int64_t) ftello(aux->fp);
+            header = (char *) malloc(info[1] + 1);
+            int fd = open(out_fn, O_RDONLY);
+            if (header == NULL || fd < 0 || pread_all(fd, header, info[1], 0) != 0)
+                mpi_die("cannot read back the header of %s: %s", out_fn, strerror(errno));
+            close(fd);
+            info[2] = (int64_t) fnv1a(header, info[1]);
+            free(header);
+        }
+    }
+    MPI_Bcast(info, 6, MPI_INT64_T, 0, MPI_COMM_WORLD);
+    MPI_Bcast(fast_dir, (int) sizeof(fast_dir), MPI_CHAR, 0, MPI_COMM_WORLD);
+    int mode = (int) info[0];
+    g_piece = info[3];
+    /* a rank's own setting of the fast location wins over the one of rank 0 */
+    if (getenv("BWA_MEM2_FAST_DIR")) {
+        strncpy(fast_dir, getenv("BWA_MEM2_FAST_DIR"), sizeof(fast_dir) - 1);
+        fast_dir[sizeof(fast_dir) - 1] = 0;
+    }
+
+    Writer *wr = NULL;
+    if (mode == OUT_DIRECT) {
+        int fd = open(out_fn, O_RDWR);
+        if (fd < 0)
+            mpi_die("cannot open the output file %s: %s.\n"
+                    "With more than one MPI rank, -o must name a file on storage that all nodes share.",
+                    out_fn, strerror(errno));
+        if (g_rank != 0) {
+            /* make sure this is the file that rank 0 has just created */
+            header = (char *) malloc(info[1] + 1);
+            if (header == NULL || pread_all(fd, header, info[1], 0) != 0 ||
+                (int64_t) fnv1a(header, info[1]) != info[2])
+                mpi_die("%s on this node is not the file that rank 0 created.\n"
+                        "With more than one MPI rank, -o must name a file on storage that all nodes share.",
+                        out_fn);
+            free(header);
+        }
+        wr = new Writer(fd, info[4], fast_dir);
+    }
+
+    if (g_rank == 0) coordinator_main(aux, w, mode, wr, info[1]);
+    else             worker_main(aux, w, mode, wr);
+
+    delete wr;
+    mem_worker_destroy(w, ert_idx_prefix);
+    return 0;
+}
+
+#endif /* USE_MPI */
