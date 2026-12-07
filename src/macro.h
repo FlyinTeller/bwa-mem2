@@ -50,6 +50,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #define SEEDS_PER_CHAIN 1
 
 #define ERT_MAX_READ_LEN 301
+#define N_SMEM_KERNEL 3
 #define READ_LEN 151
 
 #define SEQ_LEN8 128   // redundant??

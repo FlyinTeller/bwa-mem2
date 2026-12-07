@@ -217,6 +217,8 @@ typedef struct
     uint8_t *enc_qdb[MAX_THREADS];
     
     int64_t wsize_mem[MAX_THREADS];
+    int64_t wsize_mem_s[MAX_THREADS];
+    int64_t wsize_mem_r[MAX_THREADS];
 } mem_cache;
 
 typedef struct memory_mapped_file_t {
