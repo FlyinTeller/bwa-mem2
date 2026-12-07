@@ -32,12 +32,14 @@ submit() {  # nodes BIN MODE INPUT FAST REP
 last=$(echo $NODES | awk '{print $NF}')
 for rep in $(seq 1 "$REPS"); do
     for mode in $MODES; do
-        echo "plain 1 $mode gz: $(submit 1 plain "$mode" gz 0 "$rep")"
-        for n in $NODES; do
-            echo "mpi $n $mode gz: $(submit "$n" mpi "$mode" gz 1 "$rep")"
+        # gz: rank 0 reads and sends the reads; plain: every rank reads the files itself
+        for input in gz plain; do
+            echo "plain 1 $mode $input: $(submit 1 plain "$mode" "$input" 0 "$rep")"
+            for n in $NODES; do
+                echo "mpi $n $mode $input: $(submit "$n" mpi "$mode" "$input" 1 "$rep")"
+            done
         done
-        # at the largest node count: uncompressed input, and no fast location
-        echo "mpi $last $mode plain: $(submit "$last" mpi "$mode" plain 1 "$rep")"
-        echo "mpi $last $mode gz, no fast dir: $(submit "$last" mpi "$mode" gz 0 "$rep")"
+        # at the largest node count: no fast location
+        echo "mpi $last $mode plain, no fast dir: $(submit "$last" mpi "$mode" plain 0 "$rep")"
     done
 done
