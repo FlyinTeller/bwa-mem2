@@ -88,6 +88,29 @@ static inline void kseq2bseq1(const kseq_t *ks, bseq1_t *s)
     s->l_seq = strnlen_s(s->seq, ERT_MAX_READ_LEN);
 }
 
+/* Read n records of the plain (not compressed) FASTA/Q file fd, starting at
+   byte off, into seqs[0], seqs[step], seqs[2*step], ... Adds the sequence
+   lengths to *size and returns the number of records read. Closes fd. */
+int bseq_read_at(int fd, int64_t off, int n, bseq1_t *seqs, int step, int64_t *size)
+{
+    int i;
+    gzFile g;
+    kseq_t *ks;
+    if (lseek(fd, off, SEEK_SET) < 0 || (g = gzdopen(fd, "r")) == 0) { close(fd); return -1; }
+    gzbuffer(g, 1 << 20);
+    ks = kseq_init(g);
+    for (i = 0; i < n; ++i) {
+        bseq1_t *q = &seqs[(int64_t) i * step];
+        if (kseq_read(ks) < 0) break;
+        trim_readno(&ks->name);
+        kseq2bseq1(ks, q);
+        *size += q->l_seq;
+    }
+    kseq_destroy(ks);
+    gzclose(g);
+    return i;
+}
+
 /* Customized for MPI processing */
 bseq1_t *bseq_read(int64_t chunk_size, int *n_, void *ks1_, void *ks2_,
                    FILE* fpp, int len, int64_t *s)

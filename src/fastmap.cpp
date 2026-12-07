@@ -1374,7 +1374,8 @@ int main_mem(int argc, char *argv[])
                 "[bwa-mem2-mpi] launcher. Launchers are not built for that amount of data (Open MPI's mpirun\n"
                 "[bwa-mem2-mpi] was seen to lose part of it). Use -o with a file or a named pipe instead.\n");
     if (mpi_mem_size() > 1)
-        mpi_mem_run(&aux, idx_prefix, out_fn);
+        mpi_mem_run(&aux, idx_prefix, out_fn, argv[optind + 1],
+                    optind + 2 < argc ? argv[optind + 2] : NULL);
     else
 #endif
     process(&aux, fp, fp2, no_mt_io? 1:2, idx_prefix);

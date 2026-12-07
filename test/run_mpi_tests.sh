@@ -111,11 +111,27 @@ run_suite() {  # index prefix, extra mem flag(s), label, list of rank counts
 
 run_suite "$D/ref" "" "" "1 2 3 4"
 
-say "== uncompressed input, input from a pipe"
-zcat "$D/r1.fq.gz" > "$OUT/r1.fq"; zcat "$D/r2.fq.gz" > "$OUT/r2.fq"
-mpi_case pe 3 2 direct -K $K "$D/ref" "$OUT/r1.fq" "$OUT/r2.fq"
+say "== uncompressed input (every rank reads its batches from the files), input from a pipe"
+zcat "$D/r1.fq.gz" > "$OUT/r1.fq"; zcat "$D/r2.fq.gz" > "$OUT/r2.fq"; zcat "$D/se.fq.gz" > "$OUT/se.fq"
+for np in 2 3 4; do mpi_case pe $np 2 direct -K $K "$D/ref" "$OUT/r1.fq" "$OUT/r2.fq"; done
+grep -q "every rank reads its batches from the read files" "$OUT/mpi_pe_np4_direct.log" \
+    && ok "plain FASTQ was read by the ranks" || bad "plain FASTQ was not read by the ranks"
+mpi_case pe   3 2 funnel -K $K "$D/ref" "$OUT/r1.fq" "$OUT/r2.fq"
+mpi_case se   3 2 direct -K $K "$D/ref" "$OUT/se.fq"
+mpi_case peCR 3 2 direct -K $K -C -R '@RG\tID:x\tSM:y' "$D/ref" "$OUT/r1.fq" "$OUT/r2.fq"
+mpi_case defK 2 4 direct "$D/ref" "$OUT/r1.fq" "$OUT/r2.fq"
+BWA_MEM2_MPI_SCAN=0 mpi_case pe 3 2 direct -K $K "$D/ref" "$OUT/r1.fq" "$OUT/r2.fq"
+# Windows line ends and no line end at the end of the file
+sed 's/$/\r/' "$OUT/r1.fq" | head -c -2 > "$OUT/r1crlf.fq"; sed 's/$/\r/' "$OUT/r2.fq" | head -c -2 > "$OUT/r2crlf.fq"
+mpi_case pe 3 2 direct -K $K "$D/ref" "$OUT/r1crlf.fq" "$OUT/r2crlf.fq"
+# second file shorter than the first: same result as the serial program
+head -n 400000 "$OUT/r2.fq" > "$OUT/r2short.fq"
+reference peshort 8 -K $K "$D/ref" "$OUT/r1.fq" "$OUT/r2short.fq"
+mpi_case peshort 3 2 direct -K $K "$D/ref" "$OUT/r1.fq" "$OUT/r2short.fq"
 mpi_case il 2 2 direct -K $K -p "$D/ref" "<zcat $D/interleaved.fq.gz"
-rm -f "$OUT/r1.fq" "$OUT/r2.fq"
+awk 'NR % 4 == 2 && NR > 4000 && NR < 4010 {print substr($0, 1, 50); print substr($0, 51); next} {print}' "$OUT/se.fq" > "$OUT/wrapped.fq"
+must_fail "plain FASTQ with wrapped lines" $MPIRUN -np 3 "$MPIBIN" mem -t 2 -K $K -o "$OUT/x.sam" "$D/ref" "$OUT/wrapped.fq"
+rm -f "$OUT"/*.fq
 
 say "== output spill to the fast location, and back-pressure without it"
 FAST="$OUT/fast"; rm -rf "$FAST"; mkdir -p "$FAST"

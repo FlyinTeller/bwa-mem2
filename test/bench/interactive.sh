@@ -42,7 +42,7 @@ run() {  # run TAG NODES command...
     local tag=$1 n=$2; shift 2
     rm -f "$tag.sam"
     local t0=$(date +%s.%N)
-    "$@" -o "$tag.sam" ref reads_1.fq.gz reads_2.fq.gz 2> "$tag.log"; local rc=$?
+    "$@" -o "$tag.sam" ref reads_1.fq$EXT reads_2.fq$EXT 2> "$tag.log"; local rc=$?
     local t1=$(date +%s.%N)
     local md5=$(grep -a -v '^@PG' "$tag.sam" | md5sum | cut -c1-12)
     local nul=$(tr -d -c '\000' < "$tag.sam" | wc -c)
@@ -53,11 +53,24 @@ run() {  # run TAG NODES command...
 mpi() { echo mpirun -np "$1" --map-by ppr:1:node --bind-to none "$BIN/bwa-mem2-mpi" mem $A; }
 export BWA_MEM2_FAST_DIR=${FAST_DIR:-'$LOCAL_TMPDIR'}
 BWA_MEM2_FAST_DIR=$(mpirun -np 1 bash -c 'echo $LOCAL_TMPDIR'); export BWA_MEM2_FAST_DIR
+if [ ! -s reads_1.fq ]; then
+    $one bash -c "zcat reads_1.fq.gz > reads_1.fq & zcat reads_2.fq.gz > reads_2.fq; wait"
+fi
 for rep in $(seq 1 "${REPS:-2}"); do
-    run plain_r$rep 1 $one "$BIN/bwa-mem2" mem $A
+    # gzip input: rank 0 reads and sends the reads
+    EXT=.gz
+    run plain_gz_r$rep 1 $one "$BIN/bwa-mem2" mem $A
     for n in 1 2 4; do
-        [ "$n" -le "$NN" ] && run mpi${n}_r$rep "$n" $(mpi "$n")
+        [ "$n" -le "$NN" ] && run mpi${n}_gz_r$rep "$n" $(mpi "$n")
+    done
+    # plain FASTQ: every rank reads its batches from the files
+    EXT=
+    run plain_fq_r$rep 1 $one "$BIN/bwa-mem2" mem $A
+    for n in 1 2 4; do
+        [ "$n" -le "$NN" ] && run mpi${n}_fq_r$rep "$n" $(mpi "$n")
     done
 done
-echo "--- run summary of the largest MPI run"
-grep -A12 'run summary' "mpi${NN}_r1.log"
+for f in gz fq; do
+    echo "--- run summary, $NN nodes, $f input"
+    grep -A14 'run summary' "mpi${NN}_${f}_r1.log"
+done

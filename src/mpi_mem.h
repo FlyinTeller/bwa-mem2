@@ -21,8 +21,10 @@ int  mpi_mem_size(void);
 
 /* Map all reads using every rank. Called on all ranks after the index is loaded.
  * On rank 0, aux->ks/ks2 are the opened read files and aux->fp is the output
- * with the SAM header already written. out_fn is the -o argument or NULL. */
-int  mpi_mem_run(ktp_aux_t *aux, char *ert_idx_prefix, const char *out_fn);
+ * with the SAM header already written. out_fn is the -o argument or NULL;
+ * in1 and in2 (or NULL) are the names of the read files. */
+int  mpi_mem_run(ktp_aux_t *aux, char *ert_idx_prefix, const char *out_fn,
+                 const char *in1, const char *in2);
 
 #else
 
