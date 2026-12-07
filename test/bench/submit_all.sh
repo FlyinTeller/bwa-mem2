@@ -13,7 +13,8 @@ mkdir -p "$BENCH_DIR/out" "$BENCH_DIR/logs"
 cd "$BENCH_DIR/logs"
 common="$SBATCH_COMMON --cpus-per-task=$THREADS --mem=$MEM_PER_NODE --export=ALL"
 
-dep=
+# DEP=<job id>: with "map", start the runs only after that job has succeeded
+dep=${DEP:+--dependency=afterok:$DEP}
 if [ "$what" != map ]; then
     # download on one node (needs internet access there), then build the indexes
     fid=$(sbatch --parsable $common --time="$TIME_INDEX" --nodes=1 --ntasks=1 --job-name=bwamem2-fetch \
