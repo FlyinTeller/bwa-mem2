@@ -19,6 +19,7 @@ out=$BENCH_DIR/out/$tag.sam
 [ "$MODE" = ert ] && zflag=-Z || zflag=
 args="mem -t $THREADS -K $K $zflag -o $out $REF $reads"
 
+rm -f "$out"
 {
 echo "tag=$tag job=$SLURM_JOB_ID nodes=$SLURM_JOB_NODELIST threads=$THREADS K=$K"
 echo "start=$(date +%s.%N)"
@@ -32,7 +33,7 @@ else
         BWA_MEM2_FAST_DIR=$(eval echo "$FAST_DIR")
         export BWA_MEM2_FAST_DIR
     fi
-    srun --cpus-per-task="$THREADS" --cpu-bind=cores "$BWA_DIR/bwa-mem2-mpi" $args 2> "$log"
+    eval "$LAUNCH" "$BWA_DIR/bwa-mem2-mpi" $args 2> "$log"
     rc=$?
 fi
 {

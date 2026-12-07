@@ -36,10 +36,27 @@ REF_URL=https://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/000/001/405/GCA_000001405.1
 # Keep the SAM files after their checksum has been taken? (0 = delete)
 KEEP_SAM=${KEEP_SAM:-0}
 
+# How to start the MPI binary: one rank per node, not bound to a subset of the
+# cores (the rank uses all hardware threads of its node). Evaluated in the job.
+#   srun:   'srun --cpus-per-task=$THREADS --cpu-bind=none'
+#   mpirun: 'mpirun -np $SLURM_JOB_NUM_NODES --map-by ppr:1:node --bind-to none'
+LAUNCH=${LAUNCH:-'srun --cpus-per-task=$THREADS --cpu-bind=none'}
+
+# Extra sbatch options for all jobs, e.g. "--constraint=ssd"
+SBATCH_EXTRA=${SBATCH_EXTRA:-}
+
+# Proxy for downloads from compute nodes, if they need one (else empty)
+DOWNLOAD_PROXY=${DOWNLOAD_PROXY:-}
+
+# Site settings can be kept out of this file in config.local.sh next to it.
+if [ -r "$(dirname "${BASH_SOURCE[0]}")/config.local.sh" ]; then
+    source "$(dirname "${BASH_SOURCE[0]}")/config.local.sh"
+fi
+
 # ---- derived, no need to edit ----
 REF=$BENCH_DIR/ref/GRCh38_no_alt.fna
 R1_GZ=$BENCH_DIR/reads/$SAMPLE.$COVERAGE.R1.fastq.gz
 R2_GZ=$BENCH_DIR/reads/$SAMPLE.$COVERAGE.R2.fastq.gz
 R1_PLAIN=$BENCH_DIR/reads/$SAMPLE.$COVERAGE.R1.fastq
 R2_PLAIN=$BENCH_DIR/reads/$SAMPLE.$COVERAGE.R2.fastq
-SBATCH_COMMON="${PARTITION:+--partition=$PARTITION} ${ACCOUNT:+--account=$ACCOUNT}"
+SBATCH_COMMON="${PARTITION:+--partition=$PARTITION} ${ACCOUNT:+--account=$ACCOUNT} $SBATCH_EXTRA"

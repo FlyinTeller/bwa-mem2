@@ -2,9 +2,10 @@
 # Download the reference and the reads to central storage, verify the reads
 # against the checksums published by the bucket, and make an uncompressed copy
 # of the reads. Run on a node with internet access; takes a while (about 52 GB
-# of downloads for 30x, about 210 GB uncompressed).
+# of downloads for 30x, about 210 GB uncompressed). submit_all.sh runs it as a job.
 set -euo pipefail
 source "$(dirname "$0")/config.sh"
+if [ -n "$DOWNLOAD_PROXY" ]; then export http_proxy=$DOWNLOAD_PROXY https_proxy=$DOWNLOAD_PROXY ftp_proxy=$DOWNLOAD_PROXY; fi
 mkdir -p "$BENCH_DIR/ref" "$BENCH_DIR/reads" "$BENCH_DIR/out" "$BENCH_DIR/logs"
 
 if [ ! -s "$REF" ]; then

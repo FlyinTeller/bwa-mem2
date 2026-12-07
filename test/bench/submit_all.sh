@@ -1,5 +1,5 @@
 #!/bin/bash
-# Submit the benchmark: index build (if needed), then all mapping runs.
+# Submit the benchmark: data download and index build (if needed), then all mapping runs.
 # Usage: submit_all.sh [index|map|all]      (default: all)
 #   REPS=2          repetitions of every run
 #   MODES="fm ert"  index types to test
@@ -15,7 +15,11 @@ common="$SBATCH_COMMON --cpus-per-task=$THREADS --mem=$MEM_PER_NODE --export=ALL
 
 dep=
 if [ "$what" != map ]; then
-    jid=$(sbatch --parsable $common --time="$TIME_INDEX" "$BENCH_SCRIPTS/index.sbatch")
+    # download on one node (needs internet access there), then build the indexes
+    fid=$(sbatch --parsable $common --time="$TIME_INDEX" --nodes=1 --ntasks=1 --job-name=bwamem2-fetch \
+          --wrap "bash $BENCH_SCRIPTS/fetch_data.sh")
+    echo "fetch job $fid"
+    jid=$(sbatch --parsable $common --dependency=afterok:$fid --time="$TIME_INDEX" "$BENCH_SCRIPTS/index.sbatch")
     echo "index job $jid"
     dep="--dependency=afterok:$jid"
 fi

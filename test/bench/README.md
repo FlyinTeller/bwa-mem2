@@ -7,10 +7,11 @@ whole-genome data set (GRCh38, GIAB HG002, NovaSeq 2x151 bp, 30x: about
 
 1. Build both binaries with the modules you will run with:
    `make clean; make -j multi` and `make clean; make -j USE_MPI=1 multi`.
-2. Edit `config.sh`: `BENCH_DIR` (central storage), `FAST_DIR` (node-local),
-   `MODULES`, `PARTITION`, `THREADS`.
-3. `./fetch_data.sh` on a node with internet access.
-4. `./submit_all.sh` submits the index job and, after it, all mapping runs:
+2. Edit `config.sh` (or put the settings in `config.local.sh`): `BENCH_DIR`
+   (central storage), `FAST_DIR` (node-local), `MODULES`, `PARTITION`, `THREADS`, `LAUNCH`.
+3. Optional: `sbatch smoke.sbatch` (see its header) checks launcher, fast
+   location and identical output on two nodes with generated data in minutes.
+4. `./submit_all.sh` submits the download job, the index job and, after them, all mapping runs:
    per index type and repetition, plain on 1 node, MPI on 1, 2 and 4 nodes
    (gzip input, fast location set), and on 4 nodes also uncompressed input and
    a run without the fast location.

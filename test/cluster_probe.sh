@@ -52,8 +52,9 @@ probe_stack() {  # $1 = gcc version, $2 = openmpi version
     sec "tool stack: gcc/$1 + openmpi/$2"
     (
         module purge >/dev/null 2>&1
-        echo "\$ module load gcc/$1";      module load "gcc/$1" 2>&1 | head -20
-        echo "\$ module load openmpi/$2";  module load "openmpi/$2" 2>&1 | head -20
+        # no pipe here: a pipe would run "module load" in a subshell and lose its effect
+        echo "\$ module load gcc/$1";      module load "gcc/$1" 2>&1
+        echo "\$ module load openmpi/$2";  module load "openmpi/$2" 2>&1
         module list 2>&1
         run "which gcc g++ mpicc mpicxx mpirun mpiexec srun 2>&1"
         run "g++ --version | head -1"
@@ -84,6 +85,8 @@ run "scontrol show node \$(sinfo -h -N -o '%N %c' | sort -k2 -n | tail -1 | cut 
 sec "storage: central and fast locations"
 run "echo HOME=\$HOME; echo TMPDIR=\$TMPDIR; echo WORK=\$WORK; echo SCRATCH=\$SCRATCH; echo PROJECT=\$PROJECT; env | grep -i -E '^(TMP|.*SCRATCH|.*WORK|.*PROJECT|LOCAL_TMP|SHARED_TMP|.*_DIR)=' | grep -v -i -E 'module|lmod|spack|ssh|xdg' | sort"
 run "df -hT \$HOME /tmp /dev/shm /scratch* /mnt/* /local* /user* /projects* 2>/dev/null | sort -u"
+run "ws_list 2>&1 | head -30; ws_list -l 2>&1 | head -20; ws_allocate --help 2>&1 | head -30"
+run "echo LOCAL_TMPDIR=\$LOCAL_TMPDIR SHARED_TMPDIR=\$SHARED_TMPDIR; ls -ld /local /local/* 2>&1 | head"
 run "mount | grep -E 'lustre|gpfs|beegfs|nfs|ceph|wekafs|vast' | awk '{print \$1, \$3, \$5}' | sort -u | head -40"
 run "lfs df -h 2>/dev/null | tail -8"
 run "type show-quota 2>/dev/null && show-quota 2>&1 | head -40"
