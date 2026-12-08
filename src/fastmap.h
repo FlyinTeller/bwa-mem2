@@ -60,6 +60,21 @@ struct bam_writer_s;
 #include "fast_reader.h"
 #include "bwa_thp.h"
 
+/* Optional callbacks for a caller that feeds the pipeline cohorts which are
+ * not consecutive in the input, and that collects the output per cohort (the
+ * MPI build: each rank maps a subset of the cohorts). Both are called from the
+ * pipeline's own threads, one cohort at a time and in pipeline order. Either
+ * may be NULL. */
+struct mem_cohort_hooks {
+	/* Process step, before a cohort's first reads are aligned: the position
+	 * in the whole input of the cohort's first read. Becomes aux->n_processed,
+	 * which read ids and the default tie-break are derived from. */
+	int64_t (*first_read_id)(void *ctx);
+	/* Write step, after the last record of a cohort of n_reads reads went to
+	 * aux->fp and before the next cohort may write. */
+	void (*cohort_written)(void *ctx, int64_t n_reads);
+};
+
 typedef struct {
 	kseq_t *ks, *ks2;
 	/* Fast-path reader (default). When legacy_reader is set, the gzFile/kseq
@@ -152,6 +167,9 @@ typedef struct {
 	 * this equals k. Stored by the write step (release), loaded by the process
 	 * step's streaming callback (acquire). */
 	int64_t items_written;
+	/* See struct mem_cohort_hooks; NULL (the default) changes nothing. */
+	const struct mem_cohort_hooks *cohort_hooks;
+	void *cohort_hooks_ctx;
 } ktp_aux_t;
 
 typedef struct {

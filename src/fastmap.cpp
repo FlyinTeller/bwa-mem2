@@ -1115,6 +1115,11 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
     {
         static int task = 0;
         ret->seq = aux->items_processed++;   /* step 1 runs items in pipeline order */
+        /* A cohort starts with this item (none is accumulating and the item
+         * has reads): let the caller place it in the whole input. */
+        if (aux->cohort_hooks && aux->cohort_hooks->first_read_id
+            && aux->cohort_n == 0 && ret->n_seqs > 0)
+            aux->n_processed = aux->cohort_hooks->first_read_id(aux->cohort_hooks_ctx);
         stream_ctx_t stream_ctx;
         /* regs must hold the whole COHORT, not just the reads this item carries.
          * A sliced cohort aligns each slice as it arrives and keeps the results
@@ -1503,6 +1508,11 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
         if (aux->stream_stats && stream_item(aux, ret) && ret->n_seqs > 0)
             fprintf(stderr, "[0000] stream_output: %d of %d reads written early\n",
                     ret->n_streamed, ret->n_seqs);
+        /* The item that completes a cohort carries all of its records. Tell
+         * the caller before the next item is allowed to write. */
+        if (aux->cohort_hooks && aux->cohort_hooks->cohort_written && ret->cohort_complete
+            && ret->n_seqs > 0)
+            aux->cohort_hooks->cohort_written(aux->cohort_hooks_ctx, ret->n_seqs);
         /* Every record of this item is out: let the next item write early. */
         __atomic_store_n(&aux->items_written, ret->seq + 1, __ATOMIC_RELEASE);
         if (sp_enabled()) {
