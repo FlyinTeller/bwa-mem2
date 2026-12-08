@@ -30,6 +30,7 @@ Contacts: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@
 
 // ----------------------------------
 #include "main.h"
+#include "readsrc.h"
 #include "mpi_mem.h"
 
 #ifndef PACKAGE_VERSION
@@ -47,6 +48,7 @@ int usage()
     fprintf(stderr, "Commands:\n");
     fprintf(stderr, "  index         create index\n");
     fprintf(stderr, "  mem           alignment\n");
+    fprintf(stderr, "  fqidx         index read files for the MPI build\n");
     fprintf(stderr, "  version       print version number\n");
     return 1;
 }
@@ -110,6 +112,32 @@ int main(int argc, char* argv[])
         
         /** Enable this return to avoid printing of the runtime profiling **/
         //return ret;
+    }
+    else if (strcmp(argv[1], "fqidx") == 0)
+    {
+        /* index read files, so that every MPI rank can read its part of them */
+        int64_t every = 131072;
+        int a = 2, threads = 4;
+        while (a + 1 < argc && argv[a][0] == '-') {
+            if (strcmp(argv[a], "-n") == 0) every = atol(argv[a + 1]);
+            else if (strcmp(argv[a], "-t") == 0) threads = atoi(argv[a + 1]);
+            else break;
+            a += 2;
+        }
+        if (a >= argc || every < 1) {
+            fprintf(stderr, "Usage: bwa-mem2 fqidx [-n reads per index point (131072)] [-t threads for BGZF (4)] reads.fq[.gz] ...\n"
+                    "Writes <file>.bwi next to every file. The MPI build needs it for ordinary gzip files.\n");
+            return 1;
+        }
+        ret = 0;
+        for (; a < argc; ++a) {
+            char err[1024];
+            if (fqidx_build(argv[a], every, ERT_MAX_READ_LEN, threads, err, sizeof(err)) != 0) {
+                fprintf(stderr, "[fqidx] %s\n", err);
+                ret = 1;
+            } else fprintf(stderr, "[fqidx] wrote %s.bwi\n", argv[a]);
+        }
+        return ret;
     }
     else if (strcmp(argv[1], "version") == 0)
     {

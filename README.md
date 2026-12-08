@@ -68,8 +68,21 @@ srun --cpus-per-task=$SLURM_CPUS_PER_TASK bwa-mem2-mpi mem -t $SLURM_CPUS_PER_TA
 
 How it works
 
-- Rank 0 reads the input exactly like `bwa-mem2 mem` and hands whole batches of
-  reads to the ranks; every rank (rank 0 included) maps with its own `-t` threads.
+- Rank 0 finds the batches of reads (the same batches as `bwa-mem2 mem`) and
+  hands them to the ranks; every rank (rank 0 included) maps with its `-t` threads.
+  The threads a rank needs for input and output are taken out of `-t`.
+- How the reads reach the ranks depends on the format of the read files, which
+  is taken from their first bytes, not from their names:
+
+  | Read files | What happens | Input limit |
+  |---|---|---|
+  | plain FASTQ | every rank reads its batches from the files | none in practice |
+  | BGZF (`bgzip`) | the same; every rank inflates its own batches | none in practice |
+  | gzip with index (`bwa-mem2-mpi fqidx`) | the same | none in practice |
+  | gzip without index, pipes | rank 0 inflates and sends the text | one inflating thread per file |
+  | FASTA, interleaved (`-p`) | rank 0 parses and sends the reads | parsing on rank 0 |
+
+  For the first three rows the files must be on storage that all nodes share.
 - With `-o FILE`, every rank writes its batches straight into `FILE`, at offsets
   that rank 0 assigns, so no SAM text travels between nodes. `FILE` must be on
   storage that all nodes share.
@@ -97,10 +110,19 @@ Things to know
 - Every rank loads its own copy of the index: for the human genome about 17 GB
   with the FM index and about 66 GB with the ERT index (`-Z`), plus about
   0.45 GB per thread.
-- Rank 0 reads and decompresses all input. Each input file is decompressed in a
-  thread of its own (also in the plain `bwa-mem2`; `-1` switches that off), but
-  with many large nodes the input can still become the limit; the summary shows
-  it as waiting-for-input time on the ranks.
+- Ordinary gzip cannot be entered in the middle, so without help one thread per
+  file has to inflate everything; with more than about two large nodes that
+  limits the run (the summary names the input mode and shows the waiting).
+  Either of these removes the limit without inflating the files:
+  - `bwa-mem2-mpi fqidx r1.fq.gz r2.fq.gz` writes a small index `<file>.bwi`
+    next to each file (one pass at the speed of `gzip -d`; use the same `-n`
+    for both files of a pair). It is used when it is there and still belongs
+    to the file (size and time stamp).
+  - Files written by `bgzip` (BGZF) need nothing. `bgzip -@ 16` also writes
+    faster than `gzip`, and every gzip reader can read the result.
+- Linking against zlib-ng (compat build) makes all inflating faster:
+  `make USE_MPI=1 ZLIB_LIB=/path/to/zlib-ng/lib/libz.a`. The summary shows the
+  zlib in use.
 - An error on any rank ends the whole job.
 - The plain build (`make` without `USE_MPI`) contains no MPI code.
 

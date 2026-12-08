@@ -153,6 +153,38 @@ if [ -s "$D/r1.bgzf.fq.gz" ]; then
 else
     say "(no BGZF test files; create them with test/make_bgzf.py)"
 fi
+# index files (bwa-mem2 fqidx): ordinary gzip read by every rank; batch borders found from the index
+I="$OUT/idx"; mkdir -p "$I"
+cp "$D/r1.fq.gz" "$I/i1.fq.gz"; cp "$D/r2.fq.gz" "$I/i2.fq.gz"; cp "$D/se.fq.gz" "$I/ise.fq.gz"
+cat "$D/r1.fq.gz" "$D/r1.fq.gz" > "$I/m1.fq.gz"; cat "$D/r2.fq.gz" "$D/r2.fq.gz" > "$I/m2.fq.gz"   # two gzip members
+cp "$OUT/r1.fq" "$I/p1.fq"; cp "$OUT/r2.fq" "$I/p2.fq"
+if "$MPIBIN" fqidx -n 5000 "$I/i1.fq.gz" "$I/i2.fq.gz" "$I/ise.fq.gz" "$I/m1.fq.gz" "$I/m2.fq.gz" 2> "$OUT/fqidx.log"
+then ok "fqidx on gzip files"; else bad "fqidx on gzip files (see $OUT/fqidx.log)"; fi
+for np in 2 4; do mpi_case pe $np 2 direct -K $K "$D/ref" "$I/i1.fq.gz" "$I/i2.fq.gz"; done
+grep -q "gzip with index" "$OUT/mpi_pe_np4_direct.log" && grep -q "index of the read files: used" "$OUT/mpi_pe_np4_direct.log" \
+    && ok "indexed gzip was read by the ranks" || bad "indexed gzip was not read by the ranks"
+mpi_case se   3 2 direct -K $K "$D/ref" "$I/ise.fq.gz"
+mpi_case defK 2 4 direct "$D/ref" "$I/i1.fq.gz" "$I/i2.fq.gz"
+reference pemm 8 -K $K "$D/ref" "$I/m1.fq.gz" "$I/m2.fq.gz"
+mpi_case pemm 3 2 direct -K $K "$D/ref" "$I/m1.fq.gz" "$I/m2.fq.gz"
+# an index made with another spacing for the second file: no jumping, same result
+"$MPIBIN" fqidx -n 777 "$I/i2.fq.gz" 2>> "$OUT/fqidx.log"
+mpi_case pe 3 2 direct -K $K "$D/ref" "$I/i1.fq.gz" "$I/i2.fq.gz"
+# a stale index (file changed afterwards) is not used
+touch -d "2001-01-01" "$I/i1.fq.gz"
+mpi_case pe 3 2 direct -K $K "$D/ref" "$I/i1.fq.gz" "$I/i2.fq.gz"
+grep -q "rank 0 inflates and sends the text" "$OUT/mpi_pe_np3_direct.log" && ok "stale index ignored" || bad "stale index was used"
+# indexes of plain and BGZF files: used to find the batch borders
+"$MPIBIN" fqidx -n 5000 "$I/p1.fq" "$I/p2.fq" 2>> "$OUT/fqidx.log"
+mpi_case pe 3 2 direct -K $K "$D/ref" "$I/p1.fq" "$I/p2.fq"
+grep -q "index of the read files: used" "$OUT/mpi_pe_np3_direct.log" && ok "index of plain files used" || bad "index of plain files not used"
+if [ -s "$D/r1.bgzf.fq.gz" ]; then
+    cp "$D/r1.bgzf.fq.gz" "$I/b1.fq.gz"; cp "$D/r2.bgzf_small.fq.gz" "$I/b2.fq.gz"
+    "$MPIBIN" fqidx -n 5000 "$I/b1.fq.gz" "$I/b2.fq.gz" 2>> "$OUT/fqidx.log"
+    mpi_case pe 4 2 direct -K $K "$D/ref" "$I/b1.fq.gz" "$I/b2.fq.gz"
+    grep -q "index of the read files: used" "$OUT/mpi_pe_np4_direct.log" && ok "index of BGZF files used" || bad "index of BGZF files not used"
+fi
+( cd "$I" && rm -f i1.fq.gz i2.fq.gz ise.fq.gz m1.fq.gz m2.fq.gz p1.fq p2.fq b1.fq.gz b2.fq.gz ./*.bwi )
 # FASTA reads: parsed by rank 0 as before
 awk 'NR % 4 == 1 {print ">" substr($0, 2)} NR % 4 == 2' "$OUT/se.fq" > "$OUT/se.fa"
 reference sefa 8 -K $K "$D/ref" "$OUT/se.fa"
