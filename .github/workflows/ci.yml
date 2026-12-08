@@ -3216,6 +3216,51 @@ jobs:
         if: always()
         run: ccache --show-stats || true
 
+  mpi-build:
+    name: MPI build (USE_MPI=1)
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    # One build with the MPI layer compiled in and its regression script, which
+    # starts up to four ranks on the runner. No compiler cache: its writer job
+    # would have to repeat this build on every push to main for one small lane.
+    timeout-minutes: 30
+    env:
+      CXX: clang++-19
+      CC: clang-19
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Install dependencies (Linux)
+        # tabix ships bgzip, which the regression script uses for BGZF reads.
+        uses: awalsh128/cache-apt-pkgs-action@acb598e5ddbc6f68a970c5da0688d2f3a9f04d05 # v1.6.0
+        with:
+          packages: zlib1g-dev libdeflate-dev autoconf automake libomp-dev libopenmpi-dev openmpi-bin tabix
+          version: 1.1
+
+      - name: Install clang-19
+        uses: ./.github/actions/install-clang-19
+
+      - name: Build with the MPI layer compiled in
+        run: make -j"$(nproc)" USE_MPI=1 BASELINE_ARCH=avx2
+
+      - name: version reports the MPI library
+        run: |
+          ./bwa-mem3 version | grep -q '^MPI: ' \
+            || { echo "::error::no MPI: line in the version of a USE_MPI=1 build"; exit 1; }
+
+      - name: Several ranks write the SAM of a single process
+        # Only a USE_MPI=1 build can run this, which is why it lives here and
+        # not in the matrix rows above.
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          MPI_SYN_FA="$GITHUB_WORKSPACE/test/fixtures/synthetic_1mb.fa" \
+          MPI_WORK_DIR="$RUNNER_TEMP/mpi" \
+          bash test/regression/mpi_byte_identity.sh
+
   # Saves the compiler caches the jobs above restore. Caches saved by a
   # pull_request or merge_group run are scoped to that ref and unreadable from
   # any other, so those runs only restore (see .github/actions/setup-ccache);
