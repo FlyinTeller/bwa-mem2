@@ -134,6 +134,7 @@ Additional integration shell scripts in `test/`:
 |---|---|
 | `pg_cl_escape_test.sh` | `@PG CL:` tab/newline escape in SAM headers |
 | `mimalloc_loaded_test.sh` | mimalloc override is active when `USE_MIMALLOC=1` |
+| `mpi_byte_identity.sh` | a `USE_MPI=1` build on 2-4 ranks writes the SAM of a single process |
 | `shm_round_trip_test.sh` | `bwa-mem3 shm` load / list / drop cycle |
 | `shm_meth_test.sh` | `--meth` index compatibility with `shm` |
 | `help_prescan_test.sh` | `--help` prints without running alignment |

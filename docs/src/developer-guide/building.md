@@ -180,6 +180,7 @@ make profile-clean
 | Variable | Default | Effect |
 |---|---|---|
 | `USE_MIMALLOC` | `1` | Include mimalloc; set `0` to use the system allocator |
+| `USE_MPI` | _(unset)_ | Set to `1` to build the MPI flavour of `mem` (needs an MPI library; see [Running on several nodes](../user-guide/multi-node.md)) |
 | `ASAN` | _(unset)_ | Set to any non-empty value to enable AddressSanitizer (forces `USE_MIMALLOC=0`); `test-binaries` builds the doctest binaries with it too |
 | `COVERAGE` | _(unset)_ | Set to enable `--coverage` at `COVERAGE_OPT` for gcov line-level coverage |
 | `COVERAGE_OPT` | `-O0` | Optimization level of a `COVERAGE=1` build. `-O0` maps gcov lines 1:1 to source; CI's coverage job uses `-O1`, which runs the tests faster but reports some inlined lines and small functions under their caller |
