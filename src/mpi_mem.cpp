@@ -276,9 +276,26 @@ static void free_batch(bseq1_t *seqs, int n)
 }
 
 /* Map one batch and return its SAM text, in read order, as one buffer. */
+static uint64_t fnv1a(const char *p, int64_t n);
+
+/* BWA_MEM2_MPI_BATCH_SUMS=1: print a checksum of the reads and of the SAM text
+   of every batch, to find where two runs differ. */
+static uint64_t batch_in_sum(const bseq1_t *seqs, int n)
+{
+    uint64_t h = 0;
+    for (int i = 0; i < n; ++i) {
+        h = h * 1099511628211ULL + fnv1a(seqs[i].name, slen0(seqs[i].name));
+        h = h * 1099511628211ULL + fnv1a(seqs[i].seq, seqs[i].l_seq);
+        h = h * 1099511628211ULL + fnv1a(seqs[i].qual, slen0(seqs[i].qual));
+    }
+    return h;
+}
+
 static char *map_batch(ktp_aux_t *aux, worker_t &w, bseq1_t *seqs, int n,
                        int64_t n_processed, int64_t *nbytes)
 {
+    static const bool sums = getenv("BWA_MEM2_MPI_BATCH_SUMS") != NULL;
+    uint64_t in_sum = sums ? batch_in_sum(seqs, n) : 0;
     mem_process_batch(aux, w, aux->opt, seqs, n, n_processed);
 
     int64_t size = 0;
@@ -292,6 +309,10 @@ static char *map_batch(ktp_aux_t *aux, worker_t &w, bseq1_t *seqs, int n,
         p += l;
     }
     free_batch(seqs, n);
+    if (sums)
+        fprintf(stderr, "[bwa-mem2-mpi] batchsum first_read=%ld reads=%d in=%016lx bytes=%ld out=%016lx rank=%d\n",
+                (long) n_processed, n, (unsigned long) in_sum, (long) size,
+                (unsigned long) fnv1a(buf, size), g_rank);
     *nbytes = size;
     return buf;
 }
