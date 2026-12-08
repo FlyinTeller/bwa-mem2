@@ -29,6 +29,7 @@ struct fast_reader {
     unsigned char *cin;
     size_t         cin_len, cin_pos, cin_cap;
     int            eof_in;
+    int            prompt;   /* fast_reader_set_prompt(): plain reads return what is there */
 
     /* gzip */
     zng_stream zs;
@@ -160,6 +161,7 @@ static int fr_read_plain(fast_reader_t *fr, unsigned char *buf, int len)
         if (r == 0) { fr->eof_in = 1; break; }
         out += (int)r;
         if (sp_enabled()) sp_read_bytes((long)r, 0);   /* fd (on-disk) bytes */
+        if (fr->prompt) break;                         /* do not wait for a full buffer */
     }
     if (sp_enabled()) sp_read_add(SP_READ_DISKWAIT, sp_wall() - _t0);
     return out;
@@ -300,6 +302,8 @@ int fast_reader_read(fast_reader_t *fr, void *buf, int len)
 }
 
 fr_format_t fast_reader_format(const fast_reader_t *fr) { return fr->fmt; }
+
+void fast_reader_set_prompt(fast_reader_t *fr, int on) { fr->prompt = on; }
 
 void fast_reader_close(fast_reader_t *fr)
 {

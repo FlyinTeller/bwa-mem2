@@ -51,6 +51,13 @@ int fast_reader_read(fast_reader_t *fr, void *buf, int len);
 
 fr_format_t fast_reader_format(const fast_reader_t *fr);
 
+/* Prompt mode (off by default): a read of plain text returns as soon as some
+ * bytes are there instead of waiting until `len` bytes or the end of the input
+ * have arrived. For a pipe whose writer delivers the text in bursts and expects
+ * each burst to be parsed before it sends the next (the MPI build feeds one
+ * cohort at a time). No effect on compressed input. */
+void fast_reader_set_prompt(fast_reader_t *fr, int on);
+
 /* Close the reader and the underlying fd, and free all buffers. */
 void fast_reader_close(fast_reader_t *fr);
 
