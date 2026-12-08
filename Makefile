@@ -521,6 +521,22 @@ OBJS=		src/fastmap.o src/bwtindex.o src/utils.o src/kthread.o \
 			src/smem_dedup.o src/lockstep_width.o src/read_memo.o src/rescue_band.o \
 			src/alt_lift.o src/read_source.o src/mpi_scan.o src/mpi_writer.o
 
+# `make USE_MPI=1` builds the MPI flavour of `mem`: one mapping run on several
+# nodes (src/mpi_mem.cpp, docs: user-guide/multi-node). Off by default; the
+# default build makes no MPI call and has no MPI dependency (the read sources,
+# the border search and the writer are plain code, built and unit-tested always). The compiler stays $(CXX):
+# only the MPI library's flags are taken from its wrapper ($(MPICXX), Open MPI's
+# --showme). Set MPI_CFLAGS / MPI_LIBS yourself for a library whose wrapper has
+# no --showme.
+ifeq ($(strip $(USE_MPI)),1)
+    MPICXX     ?= mpicxx
+    MPI_CFLAGS ?= $(shell $(MPICXX) --showme:compile 2>/dev/null)
+    MPI_LIBS   ?= $(shell $(MPICXX) --showme:link 2>/dev/null)
+    CPPFLAGS   += -DUSE_MPI $(MPI_CFLAGS)
+    LIBS       += $(MPI_LIBS)
+    OBJS       += src/mpi_mem.o
+endif
+
 # Kernel TUs (bandedSWA, kswv, ksw, sam_encode) are compiled per-tier on x86
 # and linked directly via KERNEL_TIER_OBJS_LINK. The dispatch wrappers in
 # simd_dispatch.cpp provide the unmangled entry points. On arm64 there is only

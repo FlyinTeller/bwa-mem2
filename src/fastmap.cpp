@@ -58,6 +58,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "seed_order.h"
 #include "kstring.h"   /* kstring_t/kputs: the --compat divergence-guard flag list */
 #include "mimalloc_env.h" /* bwa3_mi_batch_purge_arm / _collect: set by main.cpp in a mimalloc build */
+#include "mpi_mem.h"    /* USE_MPI=1: one run on several nodes */
 #include "rescue_env.h"    /* bwa3_env_int_strict: BWA3_BATCH_PURGE */
 /* Per-batch release of freed heap pages (aarch64 small-reference pooling).
  *
@@ -4553,6 +4554,10 @@ int main_mem(int argc, char *argv[])
      *    bwa_print_sam_hdr2. Note the meth writer claims -o itself in the first
      *    branch, so this fopen stays unreachable under --meth. */
     bam_writer_t *bam_writer = NULL;
+#ifdef USE_MPI
+    /* Several ranks: only rank 0 creates the output and writes the header. */
+    mpi_mem_output_path(&out_path, &is_o);
+#endif
 #ifdef DISABLE_OUTPUT
     /* profile-build (-DDISABLE_OUTPUT) skips ALL filesystem-touching output
      * code so wall-clock measurements aren't gated on disk speed. The
@@ -4866,7 +4871,12 @@ int main_mem(int argc, char *argv[])
     const double wall_process0 = realtime();
 
     /* Relay process function */
+#ifdef USE_MPI
+    mpi_mem_run(&aux, process, fp, fp2, pipe_workers, argv[optind + 1],
+                optind + 2 < argc ? argv[optind + 2] : NULL);
+#else
     process(&aux, fp, fp2, pipe_workers);
+#endif
 
     tprof[PROCESS][0] += __rdtsc() - tim;
     const double wall_process1 = realtime();

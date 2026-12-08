@@ -39,6 +39,7 @@ Contacts: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@
 #include <string.h>  /* strlen */
 #include <mimalloc.h>
 #include "mimalloc_env.h" /* mimalloc_env_entry */
+#include "mpi_mem.h"      /* USE_MPI=1: MPI start-up around `mem` */
 #endif
 
 
@@ -339,7 +340,13 @@ int main(int argc, char* argv[])
         for (int i = 1; i < argc; ++i) append_pg_cl_arg(&pg, argv[i]);
         ksprintf(&pg, "\n");
         bwa_pg = pg.s;
+#ifdef USE_MPI
+        mpi_mem_init(&argc, &argv);
+#endif
         ret = main_mem(argc-1, argv+1);
+#ifdef USE_MPI
+        if (ret == 0) mpi_mem_finalize();   /* else the exit handler ends the job */
+#endif
         free(bwa_pg);
     }
     else if (strcmp(argv[1], "version") == 0)
@@ -407,6 +414,12 @@ int main(int argc, char* argv[])
             fprintf(stdout, "mimalloc %d.%d.%d (%s)\n",
                     mv / 10000, (mv / 100) % 100, mv % 100,
                     active ? "active" : "linked but NOT overriding malloc");
+        }
+#endif
+#ifdef USE_MPI
+        {
+            char lib[256];
+            fprintf(stdout, "MPI: %s\n", mpi_mem_library(lib, sizeof(lib)));
         }
 #endif
         return 0;
