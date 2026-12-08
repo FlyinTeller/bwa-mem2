@@ -12,10 +12,11 @@
 #include "kseq.h"
 #include "memseq.h"
 
-struct MemSrc { const char *p; int64_t n, pos; };
+struct MemSrc { const char *p; int64_t n, pos; memseq_read_fn fn; void *ctx; };
 
 static int memsrc_read(MemSrc *m, void *buf, int len)
 {
+    if (m->fn) return m->fn(m->ctx, buf, len);
     int64_t k = m->n - m->pos < len ? m->n - m->pos : len;
     memcpy(buf, m->p + m->pos, k);
     m->pos += k;
@@ -29,6 +30,14 @@ memseq_t *memseq_open(const char *text, int64_t len)
 {
     memseq_t *m = (memseq_t *) calloc(1, sizeof(memseq_t));
     m->src.p = text; m->src.n = len; m->src.pos = 0;
+    m->ks = kseq_init(&m->src);
+    return m;
+}
+
+memseq_t *memseq_open_fn(memseq_read_fn fn, void *ctx)
+{
+    memseq_t *m = (memseq_t *) calloc(1, sizeof(memseq_t));
+    m->src.fn = fn; m->src.ctx = ctx;
     m->ks = kseq_init(&m->src);
     return m;
 }

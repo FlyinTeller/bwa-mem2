@@ -60,6 +60,7 @@
 #include <zlib.h>
 #include "mpi_mem.h"
 #include "memseq.h"
+#include "readsrc.h"
 
 /* Largest piece of one MPI message, in bytes (MPI counts are int). Larger
  * messages are sent in several pieces. BWA_MEM2_MPI_PIECE_BYTES (read on
@@ -583,7 +584,7 @@ struct Batch {
     int64_t k, n_processed;
     int n;
     bseq1_t *seqs;       /* NULL: the reads are still in the files, see o1/o2 */
-    int64_t o1, o2;      /* where the batch starts in the read files */
+    RsPos p1, p2;        /* where the batch starts in the read files */
     int64_t size;        /* sum of the read lengths */
     char *raw;           /* or: the FASTQ text of the batch, file 1 then file 2 */
     int64_t raw1, raw2;  /* bytes of text per file */
@@ -601,31 +602,40 @@ static bool g_scan = false;
 static bool g_stream = false;
 static gzFile g_gz1 = NULL, g_gz2 = NULL;
 static std::string g_in1, g_in2;
+static int g_kind1 = RS_OTHER, g_kind2 = RS_OTHER;   /* format of the read files */
+static int g_scan_threads = 4;   /* per BGZF file, for the border search on rank 0 */
 enum { IN_PARSED = 0, IN_FILES = 1, IN_TEXT = 2 };
 
 /* Walks over a FASTQ file with four lines per read. */
 struct FqScan {
-    int fd;
-    gzFile gz;          /* read from this instead of fd, and keep the text */
+    TextIn *src;
+    bool keep;          /* keep the text of the current batch (it will be sent) */
     const char *fn;
     std::vector<char> buf;
-    int64_t base;       /* file offset of buf[0] */
+    int64_t base;       /* text offset of buf[0] */
     size_t len, pos;
-    size_t mark;        /* with gz: start of the text that is still needed */
+    size_t mark;        /* with keep: start of the text that is still needed */
     bool eof;
 
-    FqScan() : fd(-1), gz(NULL), fn(0), base(0), len(0), pos(0), mark(0), eof(false) {}
-    void open_stream(gzFile g, const char *fn_) { gz = g; fn = fn_; buf.resize(64 << 20); }
+    FqScan() : src(NULL), keep(false), fn(0), base(0), len(0), pos(0), mark(0), eof(false) {}
+    ~FqScan() { delete src; }
+    void open_stream(gzFile g, const char *fn_)
+    {
+        src = rs_wrap_gz(g); keep = true; fn = fn_;
+        buf.resize(64 << 20);
+    }
+    void open_file(const char *fn_, int kind, int threads)
+    {
+        RsPos p0 = { 0, 0 };
+        fn = fn_;
+        src = rs_open(fn, kind, p0, threads);
+        if (src == NULL) mpi_die("cannot open %s: %s", fn, strerror(errno));
+        buf.resize(16 << 20);
+    }
     const char *kept() const { return &buf[mark]; }
     size_t kept_len() const { return pos - mark; }
     void release() { mark = pos; }
-    void open_file(const char *fn_)
-    {
-        fn = fn_;
-        fd = open(fn, O_RDONLY);
-        if (fd < 0) mpi_die("cannot open %s: %s", fn, strerror(errno));
-        buf.resize(16 << 20);
-    }
+    RsPos where() { src->forget(offset()); return src->pos_of(offset()); }
     int64_t offset() const { return base + (int64_t) pos; }
 
     /* Next line: its length without the line end, -1 at the end of the file. */
@@ -643,24 +653,14 @@ struct FqScan {
                 return l;
             }
             if (eof) return -1;
-            const size_t from = gz ? mark : pos;
+            const size_t from = keep ? mark : pos;
             if (from > 0) {
                 memmove(b, b + from, len - from);
                 base += (int64_t) from; len -= from; pos -= from; mark = 0;
             }
             if (len == buf.size()) { buf.resize(buf.size() * 2); b = &buf[0]; }
-            ssize_t r;
-            if (gz) {
-                /* small steps, as the serial reader takes them: with two piped
-                   inputs, asking one for much more than the other has been asked
-                   for can block both */
-                size_t want = buf.size() - len;
-                r = gzread(gz, b + len, (unsigned) (want < 16384 ? want : 16384));
-                if (r < 0) mpi_die("cannot read %s: damaged or cut off compressed data", fn);
-            } else {
-                do r = read(fd, b + len, buf.size() - len); while (r < 0 && errno == EINTR);
-                if (r < 0) mpi_die("cannot read %s: %s", fn, strerror(errno));
-            }
+            int64_t r = src->read(b + len, (int64_t) (buf.size() - len));
+            if (r < 0) mpi_die("cannot read %s: %s", fn, src->error());
             if (r == 0) eof = true;
             len += (size_t) r;
         }
@@ -688,7 +688,9 @@ static bool scan_batch(FqScan &f1, FqScan *f2, int64_t chunk_size, Batch *b)
 {
     int64_t l = 0;
     b->seqs = NULL; b->n = 0; b->size = 0; b->raw = NULL; b->raw1 = b->raw2 = 0;
-    b->o1 = f1.offset(); b->o2 = f2 ? f2->offset() : 0;
+    const RsPos none = { 0, 0 };
+    b->p1 = f1.keep ? none : f1.where();
+    b->p2 = f2 && !f2->keep ? f2->where() : none;
     while (f1.next(&l)) {
         int64_t l2 = 0;
         if (f2 && !f2->next(&l2)) {
@@ -701,7 +703,7 @@ static bool scan_batch(FqScan &f1, FqScan *f2, int64_t chunk_size, Batch *b)
     }
     if (b->n == 0 && f2 && f2->next(&l))
         fprintf(stderr, "[W::%s] the 1st file has fewer sequences.\n", __func__);
-    if (b->n > 0 && f1.gz) {   /* keep the text of the batch */
+    if (b->n > 0 && f1.keep) {   /* keep the text of the batch */
         b->raw1 = (int64_t) f1.kept_len();
         b->raw2 = f2 ? (int64_t) f2->kept_len() : 0;
         b->raw = (char *) malloc(b->raw1 + b->raw2 + 1);
@@ -715,40 +717,43 @@ static bool scan_batch(FqScan &f1, FqScan *f2, int64_t chunk_size, Batch *b)
 }
 
 struct ParseJob {
-    const char *fn; int64_t off, size; int n, got; bseq1_t *seqs;
+    const char *fn; int kind; RsPos pos; int64_t size; int n, got; bseq1_t *seqs;
     const char *mem; int64_t mem_len;   /* text in memory instead of the file */
 };
 
-/* As bseq_read_at() of bwa.cpp, for text in memory. */
-static int read_mem(const char *mem, int64_t len, int n, bseq1_t *seqs, int step, int64_t *size)
+static int textin_read(void *ctx, void *buf, int len)
 {
-    memseq_t *m = memseq_open(mem, len);
+    int64_t r = ((TextIn *) ctx)->read((char *) buf, len);
+    return r < 0 ? 0 : (int) r;
+}
+
+/* Read n reads with the parser of the serial program, as bseq_read_orig() does. */
+static void *parse_job(void *arg)
+{
+    ParseJob *j = (ParseJob *) arg;
+    const int step = g_in2.empty() ? 1 : 2;
+    TextIn *in = NULL;
+    memseq_t *m;
+    if (j->mem) m = memseq_open(j->mem, j->mem_len);
+    else {
+        in = rs_open(j->fn, j->kind, j->pos, 1);
+        if (in == NULL) mpi_die("cannot open %s: %s", j->fn, strerror(errno));
+        m = memseq_open_fn(textin_read, in);
+    }
     memseq_rec_t r;
     int i;
-    for (i = 0; i < n && memseq_next(m, &r); ++i) {
-        bseq1_t *q = &seqs[(int64_t) i * step];
+    for (i = 0; i < j->n && memseq_next(m, &r); ++i) {
+        bseq1_t *q = &j->seqs[(int64_t) i * step];
         q->name = strdup(r.name);
         q->comment = r.comment ? strdup(r.comment) : 0;
         q->seq = strdup(r.seq);
         q->qual = r.qual ? strdup(r.qual) : 0;
         q->l_seq = (int) (r.l_seq < ERT_MAX_READ_LEN ? r.l_seq : ERT_MAX_READ_LEN);
-        *size += q->l_seq;
+        j->size += q->l_seq;
     }
     memseq_close(m);
-    return i;
-}
-
-static void *parse_job(void *arg)
-{
-    ParseJob *j = (ParseJob *) arg;
-    const int step = g_in2.empty() ? 1 : 2;
-    if (j->mem) {
-        j->got = read_mem(j->mem, j->mem_len, j->n, j->seqs, step, &j->size);
-        return 0;
-    }
-    int fd = open(j->fn, O_RDONLY);
-    if (fd < 0) mpi_die("cannot open %s: %s", j->fn, strerror(errno));
-    j->got = bseq_read_at(fd, j->off, j->n, j->seqs, step, &j->size);
+    delete in;
+    j->got = i;
     return 0;
 }
 
@@ -758,8 +763,8 @@ static void parse_batch(ktp_aux_t *aux, Batch *b)
     const bool two = !g_in2.empty();
     b->seqs = (bseq1_t *) calloc(b->n, sizeof(bseq1_t));
     if (b->seqs == NULL) mpi_die("out of memory");
-    ParseJob j1 = { g_in1.c_str(), b->o1, 0, two ? b->n / 2 : b->n, 0, b->seqs, b->raw, b->raw1 };
-    ParseJob j2 = { g_in2.c_str(), b->o2, 0, b->n / 2, 0, b->seqs + 1,
+    ParseJob j1 = { g_in1.c_str(), g_kind1, b->p1, 0, two ? b->n / 2 : b->n, 0, b->seqs, b->raw, b->raw1 };
+    ParseJob j2 = { g_in2.c_str(), g_kind2, b->p2, 0, b->n / 2, 0, b->seqs + 1,
                     b->raw ? b->raw + b->raw1 : NULL, b->raw2 };
     pthread_t t2;
     if (two && pthread_create(&t2, 0, parse_job, &j2) != 0) mpi_die("cannot start a thread");
@@ -780,16 +785,17 @@ static void parse_batch(ktp_aux_t *aux, Batch *b)
     }
 }
 
-/* True if fn is a regular file that starts like a FASTQ file. */
-static bool plain_fastq(const char *fn)
+/* Kind of a read file if it holds FASTQ and can be entered in the middle, else RS_OTHER. */
+static int fastq_kind(const char *fn)
 {
-    struct stat sb;
+    int kind = rs_kind(fn);
+    if (kind == RS_OTHER) return kind;
+    RsPos p0 = { 0, 0 };
     char c = 0;
-    int fd = open(fn, O_RDONLY);
-    if (fd < 0) return false;
-    bool ok = fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && read(fd, &c, 1) == 1 && c == '@';
-    close(fd);
-    return ok;
+    TextIn *in = rs_open(fn, kind, p0, 1);
+    if (in == NULL || in->read(&c, 1) != 1 || c != '@') kind = RS_OTHER;
+    delete in;
+    return kind;
 }
 
 /* On ranks other than 0: reads batches from the files ahead of the mapper. */
@@ -882,7 +888,7 @@ static void worker_main(ktp_aux_t *aux, worker_t &w, int mode, Writer *wr)
                 char *buf = recv_blob(0, TAG_BATCH_HDR, TAG_BATCH_DATA, hdr);
                 Batch b;
                 b.k = hdr[0]; b.n_processed = hdr[1]; b.n = (int) hdr[2];
-                b.o1 = b.o2 = b.size = 0; b.raw = NULL; b.raw1 = b.raw2 = 0;
+                b.p1.a = b.p1.b = b.p2.a = b.p2.b = b.size = 0; b.raw = NULL; b.raw1 = b.raw2 = 0;
                 b.seqs = unpack_batch(buf, b.n);
                 free(buf);
                 parser.push(b);
@@ -894,18 +900,19 @@ static void worker_main(ktp_aux_t *aux, worker_t &w, int mode, Writer *wr)
                 memcpy(m, buf, sizeof(m));
                 Batch b;
                 b.k = hdr[0]; b.n_processed = hdr[1]; b.n = (int) hdr[2];
-                b.o1 = b.o2 = 0; b.seqs = NULL;
+                b.p1.a = b.p1.b = b.p2.a = b.p2.b = 0; b.seqs = NULL;
                 b.raw1 = m[0]; b.raw2 = m[1]; b.size = m[2];
                 memmove(buf, buf + sizeof(m), b.raw1 + b.raw2);
                 b.raw = buf;
                 parser.push(b);
             }
             else if (ms.MPI_TAG == TAG_RANGE) {
-                int64_t m[6];
-                MPI_Recv(m, 6, MPI_INT64_T, 0, TAG_RANGE, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                int64_t m[8];
+                MPI_Recv(m, 8, MPI_INT64_T, 0, TAG_RANGE, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
                 Batch b;
                 b.k = m[0]; b.n_processed = m[1]; b.n = (int) m[2]; b.size = m[3];
-                b.o1 = m[4]; b.o2 = m[5]; b.seqs = NULL; b.raw = NULL; b.raw1 = b.raw2 = 0;
+                b.p1.a = m[4]; b.p1.b = m[5]; b.p2.a = m[6]; b.p2.b = m[7];
+                b.seqs = NULL; b.raw = NULL; b.raw1 = b.raw2 = 0;
                 parser.push(b);
             }
             else if (ms.MPI_TAG == TAG_OFFSET) {
@@ -997,8 +1004,8 @@ struct Reader {
         ktp_aux_t *aux = r->aux;
         FqScan f1, f2;
         if (g_scan) {
-            f1.open_file(g_in1.c_str());
-            if (!g_in2.empty()) f2.open_file(g_in2.c_str());
+            f1.open_file(g_in1.c_str(), g_kind1, g_scan_threads);
+            if (!g_in2.empty()) f2.open_file(g_in2.c_str(), g_kind2, g_scan_threads);
         } else if (g_stream) {
             f1.open_stream(g_gz1, g_in1.c_str());
             if (g_gz2) f2.open_stream(g_gz2, g_in2.c_str());
@@ -1007,7 +1014,7 @@ struct Reader {
             Batch b;
             int64_t sz = 0;
             double t = now_sec();
-            b.o1 = b.o2 = b.size = 0; b.raw = NULL; b.raw1 = b.raw2 = 0;
+            b.p1.a = b.p1.b = b.p2.a = b.p2.b = b.size = 0; b.raw = NULL; b.raw1 = b.raw2 = 0;
             if (g_scan || g_stream) {
                 const bool two = g_scan ? !g_in2.empty() : g_gz2 != NULL;
                 if (!scan_batch(f1, two ? &f2 : NULL, aux->task_size, &b)) b.n = -1;
@@ -1183,9 +1190,11 @@ static void print_report(const std::vector<RankStats> &st, const Reader &rd, dou
             mode == OUT_DIRECT ? "every rank writes into the output file"
                                : "sent to rank 0 (output is not a regular file)");
     fprintf(stderr, "[bwa-mem2-mpi] input: %s\n", g_scan ?
-            "every rank reads its batches from the read files (plain FASTQ)" : g_stream ?
+            (g_kind1 == RS_BGZF ? "every rank reads its batches from the read files (BGZF)" :
+             "every rank reads its batches from the read files (plain FASTQ)") : g_stream ?
             "rank 0 inflates and sends the text, the ranks parse it (compressed or piped FASTQ)" :
             "rank 0 reads, parses and sends the reads");
+    fprintf(stderr, "[bwa-mem2-mpi] zlib: %s\n", zlibVersion());
     fprintf(stderr, "[bwa-mem2-mpi] %4s %8s %12s %9s %9s %9s %9s %9s %11s %11s\n", "rank", "batches",
             "reads", "parse_s", "map_s", "idle_s", "outwait_s", "write_s", "written_GB", "spilled_GB");
     for (size_t r = 0; r < st.size(); ++r) {
@@ -1250,8 +1259,8 @@ static void coordinator_main(ktp_aux_t *aux, worker_t &w, int mode, Writer *wr, 
                                               b.n_processed, b.n, buf, nbytes));
             }
             else if (b.seqs == NULL) {
-                int64_t m[6] = { b.k, b.n_processed, b.n, b.size, b.o1, b.o2 };
-                MPI_Send(m, 6, MPI_INT64_T, r, TAG_RANGE, MPI_COMM_WORLD);
+                int64_t m[8] = { b.k, b.n_processed, b.n, b.size, b.p1.a, b.p1.b, b.p2.a, b.p2.b };
+                MPI_Send(m, 8, MPI_INT64_T, r, TAG_RANGE, MPI_COMM_WORLD);
             }
             else {
                 int64_t nbytes = 0;
@@ -1381,7 +1390,7 @@ int mpi_mem_run(ktp_aux_t *aux, char *ert_idx_prefix, const char *out_fn,
     /* Rank 0 decides how the output is written and tells the others. */
     /* info: mode, header length, header checksum, message piece size,
      * output memory cap in bytes, length of rank 0's BWA_MEM2_FAST_DIR */
-    int64_t info[7] = { OUT_FUNNEL, 0, 0, MPI_MEM_PIECE_BYTES, 4096LL << 20, 0, 0 };
+    int64_t info[9] = { OUT_FUNNEL, 0, 0, MPI_MEM_PIECE_BYTES, 4096LL << 20, 0, 0, RS_OTHER, RS_OTHER };
     g_in1 = in1 ? in1 : "";
     g_in2 = in2 ? in2 : "";
     char fast_dir[4096] = "";
@@ -1397,11 +1406,13 @@ int mpi_mem_run(ktp_aux_t *aux, char *ert_idx_prefix, const char *out_fn,
             strcpy(fast_dir, e);
             info[5] = (int64_t) strlen(e);
         }
-        /* plain FASTQ files: every rank reads its batches itself */
+        /* FASTQ files that can be entered in the middle (plain, BGZF): every
+           rank reads its batches itself */
         e = getenv("BWA_MEM2_MPI_SCAN");
-        if (!(e && atoi(e) == 0) && !(aux->opt->flag & MEM_F_SMARTPE) && in1 && plain_fastq(in1) &&
-            (in2 == NULL || plain_fastq(in2)))
-            info[6] = IN_FILES;
+        int k1 = in1 ? fastq_kind(in1) : RS_OTHER, k2 = in2 ? fastq_kind(in2) : RS_PLAIN;
+        if (!(e && atoi(e) == 0) && !(aux->opt->flag & MEM_F_SMARTPE) && k1 != RS_OTHER && k2 != RS_OTHER) {
+            info[6] = IN_FILES; info[7] = k1; info[8] = k2;
+        }
         else if (!(e && atoi(e) == 0) && !(aux->opt->flag & MEM_F_SMARTPE) && gz1) {
             /* a FASTQ stream (not FASTA)? look at the first byte and put it back */
             int c1 = gzgetc((gzFile) gz1), c2 = gz2 ? gzgetc((gzFile) gz2) : '@';
@@ -1427,13 +1438,16 @@ int mpi_mem_run(ktp_aux_t *aux, char *ert_idx_prefix, const char *out_fn,
             free(header);
         }
     }
-    MPI_Bcast(info, 7, MPI_INT64_T, 0, MPI_COMM_WORLD);
+    MPI_Bcast(info, 9, MPI_INT64_T, 0, MPI_COMM_WORLD);
     g_scan = info[6] == IN_FILES;
     g_stream = info[6] == IN_TEXT;
-    if (g_scan && g_rank != 0 && (!plain_fastq(g_in1.c_str()) ||
-                                  (!g_in2.empty() && !plain_fastq(g_in2.c_str()))))
-        mpi_die("cannot read the read files on this node. With plain FASTQ input every rank reads the\n"
-                "files itself, so they must be on storage that all nodes share (or set BWA_MEM2_MPI_SCAN=0).");
+    g_kind1 = (int) info[7]; g_kind2 = (int) info[8];
+    if (getenv("BWA_MEM2_MPI_INFLATE_THREADS") && atoi(getenv("BWA_MEM2_MPI_INFLATE_THREADS")) > 0)
+        g_scan_threads = atoi(getenv("BWA_MEM2_MPI_INFLATE_THREADS"));
+    if (g_scan && g_rank != 0 && (rs_kind(g_in1.c_str()) != g_kind1 ||
+                                  (!g_in2.empty() && rs_kind(g_in2.c_str()) != g_kind2)))
+        mpi_die("cannot read the read files on this node. With plain or BGZF FASTQ input every rank reads\n"
+                "the files itself, so they must be on storage that all nodes share (or set BWA_MEM2_MPI_SCAN=0).");
     MPI_Bcast(fast_dir, (int) sizeof(fast_dir), MPI_CHAR, 0, MPI_COMM_WORLD);
     int mode = (int) info[0];
     g_piece = info[3];
@@ -1449,7 +1463,12 @@ int mpi_mem_run(ktp_aux_t *aux, char *ert_idx_prefix, const char *out_fn,
     {
         const int files = g_in2.empty() ? 1 : 2;
         int io = mode == OUT_DIRECT ? 1 : 0;            /* writer */
-        if (g_scan) io += files + (g_rank == 0 ? 1 : 0); /* file readers, border search */
+        if (g_scan) {                                   /* file readers, border search */
+            io += files;
+            if (g_rank == 0)
+                io += 1 + (g_kind1 == RS_BGZF ? g_scan_threads : 0)
+                        + (files == 2 && g_kind2 == RS_BGZF ? g_scan_threads : 0);
+        }
         else if (g_stream) io += files + (g_rank == 0 ? 1 + n_inflate : 0);
         else if (g_rank == 0) io += 1 + n_inflate;      /* reader, decompression */
         if (io > aux->opt->n_threads / 8) io = aux->opt->n_threads / 8;

@@ -135,6 +135,24 @@ grep -q "rank 0 inflates and sends the text" "$OUT/mpi_pe_np4_direct.log" \
     && ok "compressed FASTQ was parsed by the ranks" || bad "compressed FASTQ was not parsed by the ranks"
 mpi_case pe 3 2 direct -K $K "$D/ref" "<zcat $D/r1.fq.gz" "<zcat $D/r2.fq.gz"
 BWA_MEM2_MPI_SCAN=0 mpi_case pe 3 2 direct -K $K "$D/ref" "$D/r1.fq.gz" "$D/r2.fq.gz"
+# BGZF (bgzip) files: every rank inflates and reads its own batches
+if [ -s "$D/r1.bgzf.fq.gz" ]; then
+    for np in 2 4; do mpi_case pe $np 2 direct -K $K "$D/ref" "$D/r1.bgzf.fq.gz" "$D/r2.bgzf.fq.gz"; done
+    grep -q "from the read files (BGZF)" "$OUT/mpi_pe_np4_direct.log" \
+        && ok "BGZF was read by the ranks" || bad "BGZF was not read by the ranks"
+    mpi_case pe 3 2 funnel -K $K "$D/ref" "$D/r1.bgzf.fq.gz" "$D/r2.bgzf.fq.gz"
+    mpi_case se 3 2 direct -K $K "$D/ref" "$D/se.bgzf.fq.gz"
+    # small blocks of different sizes in the two files, one inflate thread, mixed with a plain file
+    mpi_case pe 3 2 direct -K $K "$D/ref" "$D/r1.bgzf_small.fq.gz" "$D/r2.bgzf_small.fq.gz"
+    BWA_MEM2_MPI_INFLATE_THREADS=1 mpi_case pe 3 2 direct -K $K "$D/ref" "$D/r1.bgzf.fq.gz" "$D/r2.bgzf_small.fq.gz"
+    mpi_case pe 3 2 direct -K $K "$D/ref" "$OUT/r1.fq" "$D/r2.bgzf.fq.gz"
+    BWA_MEM2_MPI_SCAN=0 mpi_case pe 3 2 direct -K $K "$D/ref" "$D/r1.bgzf.fq.gz" "$D/r2.bgzf.fq.gz"
+    head -c 30000000 "$D/r1.bgzf.fq.gz" > "$OUT/trunc.bgzf.fq.gz"
+    must_fail "cut off BGZF input" $MPIRUN -np 3 "$MPIBIN" mem -t 2 -K $K -o "$OUT/x.sam" "$D/ref" "$OUT/trunc.bgzf.fq.gz"
+    rm -f "$OUT/trunc.bgzf.fq.gz"
+else
+    say "(no BGZF test files; create them with test/make_bgzf.py)"
+fi
 # FASTA reads: parsed by rank 0 as before
 awk 'NR % 4 == 1 {print ">" substr($0, 2)} NR % 4 == 2' "$OUT/se.fq" > "$OUT/se.fa"
 reference sefa 8 -K $K "$D/ref" "$OUT/se.fa"

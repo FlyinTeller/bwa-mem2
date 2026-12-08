@@ -75,7 +75,6 @@ extern char bwa_rg_id[256];
 extern "C" {
 #endif
     bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int64_t *s);
-    int bseq_read_at(int fd, int64_t off, int n, bseq1_t *seqs, int step, int64_t *size);
 
     bseq1_t *bseq_read(int64_t chunk_size, int *n_, void *ks1_,
                        void *ks2_, FILE* fpp, int len,
